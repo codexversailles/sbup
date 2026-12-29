@@ -4,6 +4,9 @@
 .sbup_quarantine/
 .janitor/
 .janitor_quarantine/
+.cache/
+__pycache__/
+*.pyc
 *.db
 *.db-wal
 *.db-shm

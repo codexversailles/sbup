@@ -914,6 +914,20 @@ impl UndoJournalManager {
         })
     }
 
+    pub fn manifest_kind_for_tx(&self, tx_id: &str) -> Result<Option<ManifestKind>, JournalError> {
+        let conn = self.open_connection()?;
+        let row_res = conn.query_row(
+            "SELECT kind FROM manifests WHERE tx_id = ?1 LIMIT 1",
+            params![tx_id],
+            |r| r.get::<_, String>(0),
+        );
+        match row_res {
+            Ok(kind_s) => Ok(Some(kind_from_db(&kind_s)?)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(JournalError::Sql(e)),
+        }
+    }
+
     pub fn list_tags(&self, rel_path: &str) -> Result<Vec<String>, JournalError> {
         let conn = self.open_connection()?;
         let mut stmt = conn.prepare(

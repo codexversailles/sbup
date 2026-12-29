@@ -12,6 +12,7 @@ sbup-extract = { path = "../sbup-extract" }
 sbup-index = { path = "../sbup-index" }
 sbup-journal = { path = "../sbup-journal" }
 sbup-ntfs = { path = "../sbup-ntfs" }
+sbup-router = { path = "../sbup-router" }
 serde.workspace = true
 thiserror.workspace = true
 

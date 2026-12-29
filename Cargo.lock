@@ -457,6 +457,7 @@ dependencies = [
  "sbup-api",
  "sbup-engine",
  "sbup-index",
+ "sbup-router",
 ]
 
 [[package]]
@@ -482,6 +483,7 @@ dependencies = [
  "sbup-index",
  "sbup-journal",
  "sbup-ntfs",
+ "sbup-router",
  "serde",
  "serde_json",
  "tempfile",
@@ -551,6 +553,19 @@ dependencies = [
 [[package]]
 name = "sbup-router"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "regex",
+ "rusqlite",
+ "safetensors",
+ "sbup-api",
+ "sbup-contracts",
+ "sbup-ntfs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "serde"

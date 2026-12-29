@@ -124,6 +124,13 @@ pub struct CandidateSlots {
     pub all_file_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedDocumentText {
+    pub rel_path: String,
+    pub content_hash: String,
+    pub text: String,
+}
+
 fn fts_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").expect("fts_token_re"))
@@ -855,6 +862,62 @@ impl IndexStore {
             embedder_mode: self.embedder.mode().to_string(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    pub fn list_indexed_documents(
+        &self,
+        subpath: &str,
+    ) -> Result<Vec<IndexedDocumentText>, IndexError> {
+        let (norm, _) = safe_resolve_under_root(
+            &self.root,
+            subpath,
+            ResolveOptions {
+                allow_dot: true,
+                allow_internal: false,
+                allow_quarantine: false,
+            },
+        )?;
+        let prefix = if norm == "." {
+            String::new()
+        } else {
+            format!("{norm}/")
+        };
+        let conn = self.open_read_connection()?;
+        let mut inv_stmt = conn.prepare(
+            "SELECT rel_path, content_hash FROM files_inventory ORDER BY rel_path ASC",
+        )?;
+        let inv_rows: Vec<(String, String)> = inv_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut chunk_stmt = conn.prepare(
+            "SELECT doc_id, text FROM chunks ORDER BY doc_id ASC, chunk_index ASC",
+        )?;
+        let mut text_by_doc: HashMap<String, Vec<String>> = HashMap::new();
+        let chunk_iter = chunk_stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in chunk_iter {
+            let (doc_id, txt) = row?;
+            text_by_doc.entry(doc_id).or_default().push(txt);
+        }
+
+        let mut out = Vec::new();
+        for (rel, content_hash) in inv_rows {
+            if !prefix.is_empty() && rel != norm && !rel.starts_with(&prefix) {
+                continue;
+            }
+            let text = text_by_doc
+                .remove(&rel)
+                .map(|parts| parts.join("\n"))
+                .unwrap_or_default();
+            out.push(IndexedDocumentText {
+                rel_path: rel,
+                content_hash,
+                text,
+            });
+        }
+        Ok(out)
     }
 
     pub fn load_dedup_items(&self, subpath: &str) -> Result<Vec<DedupItem>, IndexError> {

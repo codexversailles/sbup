@@ -8,3 +8,4 @@ license.workspace = true
 sbup-api = { path = "../sbup-api" }
 sbup-engine = { path = "../sbup-engine" }
 sbup-index = { path = "../sbup-index" }
+sbup-router = { path = "../sbup-router" }

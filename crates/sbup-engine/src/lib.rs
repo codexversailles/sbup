@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use sbup_api::{EngineCommand, EngineEvent, SearchHitView, SearchQuery, UiPrefs};
 use sbup_contracts::{
@@ -19,6 +21,12 @@ use sbup_ntfs::{
     INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions, canonicalize_root,
     safe_resolve_under_root, sanitize_filename_slug, validate_open_file_target,
     validate_relative_path,
+};
+use sbup_router::{
+    BaseModernRouter, HybridDocumentRouter, HybridRouterConfig, PersonalFolderRouter,
+    PersonalTrainConfig, PersonalTrainReport, PersonalTrainingSample, RouterError, SortPreviewRow,
+    current_utc_year, default_personal_model_dir, discover_default_router_v2_dir,
+    export_dry_run_csv, has_sufficient_text, insert_routing_feedback_row, parent_folder_of_rel,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,8 +48,37 @@ pub enum EngineError {
     Journal(#[from] JournalError),
     #[error(transparent)]
     Extract(#[from] ExtractError),
+    #[error(transparent)]
+    Router(#[from] RouterError),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SortPlanOptions {
+    pub create_manifest: bool,
+    pub keep_original_names: bool,
+    pub stage_review_queue: bool,
+    pub csv_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortPlanOutcome {
+    pub rows: Vec<SortPreviewRow>,
+    pub manifest: Option<DryRunManifestV2>,
+    pub auto_routed_count: usize,
+    pub personal_routed_count: usize,
+    pub review_count: usize,
+    pub unchanged_in_place_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackReceipt {
+    pub rel_path: String,
+    pub predicted_folder: String,
+    pub chosen_folder: String,
+    pub source: String,
+    pub update_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,6 +164,9 @@ pub struct SbupEngine {
     index: Option<IndexStore>,
     journal: Option<UndoJournalManager>,
     svd_dir: Option<PathBuf>,
+    router_v2_dir: Option<PathBuf>,
+    personal_model_dir: Option<PathBuf>,
+    router: Option<Mutex<HybridDocumentRouter>>,
 }
 
 impl SbupEngine {
@@ -136,6 +176,9 @@ impl SbupEngine {
             index: None,
             journal: None,
             svd_dir: discover_default_svd_dir(),
+            router_v2_dir: discover_default_router_v2_dir(),
+            personal_model_dir: None,
+            router: None,
         }
     }
 
@@ -145,14 +188,47 @@ impl SbupEngine {
         prefs: UiPrefs,
         svd_dir: Option<&Path>,
     ) -> Result<Self, EngineError> {
+        Self::open_with_models(root, location, prefs, svd_dir, None)
+    }
+
+    pub fn open_with_models(
+        root: impl AsRef<Path>,
+        location: IndexLocation,
+        prefs: UiPrefs,
+        svd_dir: Option<&Path>,
+        router_v2_dir: Option<&Path>,
+    ) -> Result<Self, EngineError> {
         let resolved_svd = svd_dir.map(Path::to_path_buf).or_else(discover_default_svd_dir);
+        let resolved_router = router_v2_dir
+            .map(Path::to_path_buf)
+            .or_else(discover_default_router_v2_dir);
         let store = IndexStore::open(&root, location, resolved_svd.as_deref())?;
         let journal = UndoJournalManager::new(store.root(), store.db_path())?;
+        let personal_dir = default_personal_model_dir(store.db_path());
+
+        let base_model = match resolved_router.as_deref() {
+            Some(dir) => BaseModernRouter::load(dir, true).ok(),
+            None => None,
+        };
+        let personal_model = PersonalFolderRouter::load_artifacts(&personal_dir)?
+            .unwrap_or_else(PersonalFolderRouter::empty);
+        let router_cfg = HybridRouterConfig {
+            confidence_threshold: (prefs.review_confidence_threshold_pct as f32 / 100.0)
+                .clamp(0.1, 0.99),
+            min_alpha_chars: 40,
+            max_year: current_utc_year(),
+            keep_original_names: false,
+        };
+        let hybrid = HybridDocumentRouter::new(base_model, personal_model, router_cfg);
+
         Ok(Self {
             prefs,
             index: Some(store),
             journal: Some(journal),
             svd_dir: resolved_svd,
+            router_v2_dir: resolved_router,
+            personal_model_dir: Some(personal_dir),
+            router: Some(Mutex::new(hybrid)),
         })
     }
 
@@ -161,7 +237,31 @@ impl SbupEngine {
     }
 
     pub fn set_prefs(&mut self, prefs: UiPrefs) {
-        self.prefs = prefs;
+        self.prefs = prefs.clone();
+        if let Some(ref lock) = self.router {
+            if let Ok(mut guard) = lock.lock() {
+                let mut cfg = guard.config().clone();
+                cfg.confidence_threshold = (prefs.review_confidence_threshold_pct as f32 / 100.0)
+                    .clamp(0.1, 0.99);
+                guard.set_config(cfg);
+            }
+        }
+    }
+
+    pub fn has_base_router(&self) -> bool {
+        self.router
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .map(|r| r.base().is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn personal_folder_count(&self) -> usize {
+        self.router
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .map(|r| r.personal().folders().len())
+            .unwrap_or(0)
     }
 
     pub fn index(&self) -> Result<&IndexStore, EngineError> {
@@ -461,6 +561,217 @@ impl SbupEngine {
         })
     }
 
+    pub fn train_personal_folders(
+        &self,
+        config: Option<PersonalTrainConfig>,
+    ) -> Result<PersonalTrainReport, EngineError> {
+        let store = self.index()?;
+        let personal_dir = self
+            .personal_model_dir
+            .as_ref()
+            .ok_or(EngineError::NoRoot)?;
+        let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
+
+        store.refresh_index(".")?;
+        let docs = store.list_indexed_documents(".")?;
+        let mut samples = Vec::new();
+        for d in docs {
+            let Some(folder) = parent_folder_of_rel(&d.rel_path) else {
+                continue;
+            };
+            let (ok_text, _) = has_sufficient_text(&d.text, 40);
+            if !ok_text {
+                continue;
+            }
+            samples.push(PersonalTrainingSample {
+                folder,
+                rel_path: d.rel_path,
+                content_hash: d.content_hash,
+                text: d.text,
+                paragraphs: Vec::new(),
+                boxes: Vec::new(),
+            });
+        }
+
+        let cfg = config.unwrap_or_default();
+        let (personal, mut report) = PersonalFolderRouter::train_from_samples(&samples, &cfg)?;
+        let artifact_bytes = personal.save_artifacts(personal_dir)?;
+        report.artifact_bytes = artifact_bytes;
+        if let Ok(mut guard) = router_lock.lock() {
+            guard.set_personal(personal);
+        }
+        Ok(report)
+    }
+
+    pub fn propose_sort_plan(
+        &self,
+        subpath: &str,
+        opts: SortPlanOptions,
+    ) -> Result<SortPlanOutcome, EngineError> {
+        let store = self.index()?;
+        let journal = self.journal()?;
+        let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
+
+        store.refresh_index(subpath)?;
+        let docs = store.list_indexed_documents(subpath)?;
+        let all_existing: HashSet<String> = store.list_inventory_paths(".")?.into_iter().collect();
+
+        let mut rows: Vec<SortPreviewRow> = Vec::with_capacity(docs.len());
+        {
+            let mut guard = router_lock
+                .lock()
+                .map_err(|_| EngineError::InvalidArgument("router lock poisoned".to_string()))?;
+            let prev_keep = guard.config().keep_original_names;
+            if prev_keep != opts.keep_original_names {
+                let mut cfg = guard.config().clone();
+                cfg.keep_original_names = opts.keep_original_names;
+                guard.set_config(cfg);
+            }
+            for d in &docs {
+                let row = guard.route_document(&d.rel_path, &d.content_hash, &d.text, None, None)?;
+                rows.push(row);
+            }
+            if prev_keep != opts.keep_original_names {
+                let mut cfg = guard.config().clone();
+                cfg.keep_original_names = prev_keep;
+                guard.set_config(cfg);
+            }
+        }
+
+        let mut occupied = all_existing;
+        for r in &rows {
+            occupied.remove(&r.old_path);
+        }
+        HybridDocumentRouter::disambiguate_rows(&mut rows, &occupied);
+
+        if let Some(ref csv_path) = opts.csv_out {
+            export_dry_run_csv(&rows, csv_path)?;
+        }
+
+        let mut auto_routed_count = 0usize;
+        let mut personal_routed_count = 0usize;
+        let mut review_count = 0usize;
+        let mut unchanged_in_place_count = 0usize;
+        let mut ops: Vec<PlannedOperationV2> = Vec::new();
+
+        for r in &rows {
+            if r.plan.needs_review {
+                review_count += 1;
+            } else {
+                auto_routed_count += 1;
+                if r.plan.route_source == sbup_contracts::RouteSource::PersonalTrainer {
+                    personal_routed_count += 1;
+                }
+            }
+
+            let cur_parent = r
+                .old_path
+                .rsplit_once('/')
+                .map(|(p, _)| p)
+                .unwrap_or("");
+            if cur_parent.eq_ignore_ascii_case(&r.plan.target_folder)
+                && (opts.keep_original_names || r.old_path.eq_ignore_ascii_case(&r.proposed_path))
+            {
+                unchanged_in_place_count += 1;
+                continue;
+            }
+
+            if !opts.create_manifest {
+                continue;
+            }
+            if r.plan.needs_review && !opts.stage_review_queue {
+                continue;
+            }
+            if r.old_path.eq_ignore_ascii_case(&r.proposed_path) {
+                continue;
+            }
+            let reason = format!(
+                "{:?} ({:.0}%)",
+                r.plan.route_source,
+                r.plan.confidence * 100.0
+            );
+            let op = journal.build_operation_from_disk(
+                OperationKind::Move,
+                &r.old_path,
+                &r.proposed_path,
+                None,
+                reason,
+                r.plan.confidence,
+            )?;
+            ops.push(op);
+        }
+
+        let manifest = if opts.create_manifest && !ops.is_empty() {
+            Some(journal.save_manifest(ManifestKind::BatchSort, ops)?)
+        } else {
+            None
+        };
+
+        Ok(SortPlanOutcome {
+            rows,
+            manifest,
+            auto_routed_count,
+            personal_routed_count,
+            review_count,
+            unchanged_in_place_count,
+        })
+    }
+
+    pub fn record_routing_feedback(
+        &self,
+        rel_path: &str,
+        chosen_folder: &str,
+        source: &str,
+    ) -> Result<FeedbackReceipt, EngineError> {
+        let store = self.index()?;
+        let personal_dir = self
+            .personal_model_dir
+            .as_ref()
+            .ok_or(EngineError::NoRoot)?;
+        let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
+
+        let (norm_rel, abs_path) =
+            safe_resolve_under_root(store.root(), rel_path, ResolveOptions::default())?;
+        let norm_chosen = validate_relative_path(chosen_folder, ResolveOptions::default())?;
+        let doc = extract_document(&abs_path, &norm_rel)?;
+
+        let mut guard = router_lock
+            .lock()
+            .map_err(|_| EngineError::InvalidArgument("router lock poisoned".to_string()))?;
+        let current_pred = guard
+            .route_document(&norm_rel, &doc.content_hash, &doc.cleaned_text, None, None)?
+            .plan
+            .target_folder;
+
+        insert_routing_feedback_row(
+            store.db_path(),
+            &norm_rel,
+            &doc.content_hash,
+            &current_pred,
+            &norm_chosen,
+            source,
+        )?;
+        let update_ms = guard.personal_mut().apply_feedback_update(
+            &norm_rel,
+            &doc.content_hash,
+            &doc.cleaned_text,
+            None,
+            None,
+            &current_pred,
+            &norm_chosen,
+            source,
+        )?;
+        guard.personal().save_artifacts(personal_dir)?;
+
+        Ok(FeedbackReceipt {
+            rel_path: norm_rel,
+            predicted_folder: current_pred,
+            chosen_folder: norm_chosen,
+            source: source.to_string(),
+            update_ms,
+        })
+    }
+
     pub fn apply_manifest(
         &self,
         manifest_id: &str,
@@ -474,8 +785,70 @@ impl SbupEngine {
 
     pub fn undo_transaction(&self, tx_id: &str) -> Result<UndoReceipt, EngineError> {
         self.index()?.close_read_connection();
+        let was_batch_sort = matches!(
+            self.journal()?.manifest_kind_for_tx(tx_id)?,
+            Some(ManifestKind::BatchSort)
+        );
         let receipt = self.journal()?.undo_transaction(tx_id)?;
         let _ = self.index()?.refresh_index(".");
+
+        if was_batch_sort {
+            if let (Ok(store), Some(personal_dir), Some(router_lock)) = (
+                self.index(),
+                self.personal_model_dir.as_ref(),
+                self.router.as_ref(),
+            ) {
+                if let Ok(mut guard) = router_lock.lock() {
+                    let mut updated = false;
+                    for op in &receipt.operations {
+                        if op.op != OperationKind::Move {
+                            continue;
+                        }
+                        let predicted_folder = op
+                            .reverted_from
+                            .rsplit_once('/')
+                            .map(|(p, _)| p)
+                            .unwrap_or("");
+                        let restored_folder = op
+                            .restored_to
+                            .rsplit_once('/')
+                            .map(|(p, _)| p)
+                            .unwrap_or(".");
+                        if let Ok((norm_rel, abs_path)) = safe_resolve_under_root(
+                            store.root(),
+                            &op.restored_to,
+                            ResolveOptions::default(),
+                        ) {
+                            if let Ok(doc) = extract_document(&abs_path, &norm_rel) {
+                                let _ = insert_routing_feedback_row(
+                                    store.db_path(),
+                                    &norm_rel,
+                                    &doc.content_hash,
+                                    predicted_folder,
+                                    restored_folder,
+                                    "undo_revert",
+                                );
+                                let _ = guard.personal_mut().apply_feedback_update(
+                                    &norm_rel,
+                                    &doc.content_hash,
+                                    &doc.cleaned_text,
+                                    None,
+                                    None,
+                                    predicted_folder,
+                                    restored_folder,
+                                    "undo_revert",
+                                );
+                                updated = true;
+                            }
+                        }
+                    }
+                    if updated {
+                        let _ = guard.personal().save_artifacts(personal_dir);
+                    }
+                }
+            }
+        }
+
         Ok(receipt)
     }
 
@@ -490,10 +863,18 @@ impl SbupEngine {
     pub fn handle_command(&mut self, cmd: EngineCommand) -> EngineEvent {
         match cmd {
             EngineCommand::ScanRoot { root, .. } => {
-                match Self::open(&root, IndexLocation::InsideRoot, self.prefs.clone(), self.svd_dir.as_deref()) {
+                match Self::open_with_models(
+                    &root,
+                    IndexLocation::InsideRoot,
+                    self.prefs.clone(),
+                    self.svd_dir.as_deref(),
+                    self.router_v2_dir.as_deref(),
+                ) {
                     Ok(opened) => {
                         self.index = opened.index;
                         self.journal = opened.journal;
+                        self.personal_model_dir = opened.personal_model_dir;
+                        self.router = opened.router;
                         match self.refresh_index(".") {
                             Ok(m) => EngineEvent::ScanProgress {
                                 files_seen: m.total_files,
@@ -562,7 +943,59 @@ impl SbupEngine {
                     elapsed_ms: 0.0,
                 }
             }
-            _ => EngineEvent::Error("command scheduled for Sprint 2-4".to_string()),
+            EngineCommand::ProposeSort { subpath } => {
+                match self.propose_sort_plan(
+                    &subpath,
+                    SortPlanOptions {
+                        create_manifest: true,
+                        keep_original_names: false,
+                        stage_review_queue: false,
+                        csv_out: None,
+                    },
+                ) {
+                    Ok(out) => EngineEvent::SortPreview {
+                        decisions: out.rows.into_iter().map(|r| r.plan).collect(),
+                        manifest: out.manifest,
+                    },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
+            EngineCommand::TrainPersonalFolders { root } => {
+                if self.index.is_none() {
+                    if let Ok(opened) = Self::open_with_models(
+                        &root,
+                        IndexLocation::InsideRoot,
+                        self.prefs.clone(),
+                        self.svd_dir.as_deref(),
+                        self.router_v2_dir.as_deref(),
+                    ) {
+                        self.index = opened.index;
+                        self.journal = opened.journal;
+                        self.personal_model_dir = opened.personal_model_dir;
+                        self.router = opened.router;
+                    }
+                }
+                match self.train_personal_folders(None) {
+                    Ok(rep) => EngineEvent::PersonalTrainerReady {
+                        folder_count: rep.folder_count,
+                        file_count: rep.file_count,
+                        elapsed_ms: rep.elapsed_ms,
+                    },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
+            EngineCommand::RecordFeedback {
+                rel_path,
+                chosen_folder,
+            } => match self.record_routing_feedback(&rel_path, &chosen_folder, "review_queue") {
+                Ok(rec) => EngineEvent::PersonalTrainerReady {
+                    folder_count: self.personal_folder_count(),
+                    file_count: 1,
+                    elapsed_ms: rec.update_ms,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            _ => EngineEvent::Error("command scheduled for Sprint 3-4".to_string()),
         }
     }
 }

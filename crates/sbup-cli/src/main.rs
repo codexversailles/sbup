@@ -5,8 +5,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use sbup_api::{SearchQuery, UiPrefs};
-use sbup_engine::{SbupEngine, default_app_data_db_path};
+use sbup_engine::{SbupEngine, SortPlanOptions, default_app_data_db_path};
 use sbup_index::IndexLocation;
+use sbup_router::PersonalTrainConfig;
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
@@ -29,8 +30,15 @@ fn open_engine_from_args(args: &[String]) -> Result<SbupEngine, String> {
         IndexLocation::InsideRoot
     };
     let svd_dir = flag_value(args, "--svd-dir").map(PathBuf::from);
-    SbupEngine::open(&root, location, UiPrefs::default(), svd_dir.as_deref())
-        .map_err(|e| e.to_string())
+    let router_dir = flag_value(args, "--router-dir").map(PathBuf::from);
+    SbupEngine::open_with_models(
+        &root,
+        location,
+        UiPrefs::default(),
+        svd_dir.as_deref(),
+        router_dir.as_deref(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn run_bench(file_count: usize) -> Result<(), String> {
@@ -271,6 +279,87 @@ fn run_cli() -> Result<(), String> {
                 );
             }
         }
+        "teach" => {
+            let eng = open_engine_from_args(rest)?;
+            let mut cfg = PersonalTrainConfig::default();
+            if let Some(min_d) = flag_value(rest, "--min-docs").and_then(|v| v.parse::<usize>().ok())
+            {
+                cfg.min_docs_per_folder = min_d.max(1);
+            }
+            let rep = eng
+                .train_personal_folders(Some(cfg))
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Learned {} folder(s) from {} file(s) in {:.2} ms | leave-one-out acc {:.1}% | model {:.1} KB",
+                rep.folder_count,
+                rep.file_count,
+                rep.elapsed_ms,
+                rep.loo_accuracy * 100.0,
+                (rep.artifact_bytes as f64) / 1024.0,
+            );
+            for (folder, cnt) in rep.folders {
+                println!("  {} ({} files)", folder, cnt);
+            }
+        }
+        "sort" => {
+            let eng = open_engine_from_args(rest)?;
+            let subpath = flag_value(rest, "--subpath").unwrap_or_else(|| ".".to_string());
+            let opts = SortPlanOptions {
+                create_manifest: has_flag(rest, "--plan"),
+                keep_original_names: has_flag(rest, "--keep-names"),
+                stage_review_queue: has_flag(rest, "--stage-review-queue"),
+                csv_out: flag_value(rest, "--csv").map(PathBuf::from),
+            };
+            let out = eng
+                .propose_sort_plan(&subpath, opts)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Sort preview ({} file(s) | auto={} [personal={}] | needs_review={} | already_in_place={} | base_model={})",
+                out.rows.len(),
+                out.auto_routed_count,
+                out.personal_routed_count,
+                out.review_count,
+                out.unchanged_in_place_count,
+                eng.has_base_router(),
+            );
+            for r in &out.rows {
+                let dt = r.plan.iso_date.as_deref().unwrap_or("undated");
+                let flag = if r.plan.needs_review { "REVIEW" } else { "AUTO  " };
+                println!(
+                    "  [{}] {:>5.1}% | {:?} | {} | {} -> {}",
+                    flag,
+                    r.plan.confidence * 100.0,
+                    r.plan.route_source,
+                    dt,
+                    r.old_path,
+                    r.proposed_path,
+                );
+            }
+            if let Some(m) = out.manifest {
+                println!(
+                    "Dry-run batch_sort manifest: id={} sha256={} ops={}",
+                    m.manifest_id,
+                    m.manifest_sha256,
+                    m.operations.len()
+                );
+            }
+        }
+        "feedback" => {
+            let eng = open_engine_from_args(rest)?;
+            let file = flag_value(rest, "--file")
+                .ok_or_else(|| "missing --file <REL_PATH>".to_string())?;
+            let folder = flag_value(rest, "--folder")
+                .ok_or_else(|| "missing --folder <TARGET_FOLDER>".to_string())?;
+            let source =
+                flag_value(rest, "--source").unwrap_or_else(|| "review_queue".to_string());
+            let rec = eng
+                .record_routing_feedback(&file, &folder, &source)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Learned feedback in {:.2} ms: {} (was {}, now {}) [source={}]",
+                rec.update_ms, rec.rel_path, rec.predicted_folder, rec.chosen_folder, rec.source
+            );
+        }
         "bench" => {
             let n = flag_value(rest, "--files")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -279,7 +368,7 @@ fn run_cli() -> Result<(), String> {
         }
         other => {
             return Err(format!(
-                "unknown subcommand {other:?}; expected scan, search, dedup, plan-move, apply, undo, journal, or bench"
+                "unknown subcommand {other:?}; expected scan, search, dedup, teach, sort, feedback, plan-move, apply, undo, journal, or bench"
             ));
         }
     }

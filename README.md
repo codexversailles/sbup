@@ -6,7 +6,7 @@ I wanted an app that can search inside my messy folders, catch duplicate files w
 
 No chatbot, no cloud subscription, no permanent delete button, and built to stay under `200 MB` of RAM on a regular 4-core laptop with no GPU.
 
-## Where Sbup Is Right Now (Sprint 1 Complete)
+## Where Sbup Is Right Now (Sprint 2 Complete)
 
 I am building Sbup in 7 Agile sprints so every piece gets tested on real folders before adding the next layer.
 
@@ -14,8 +14,8 @@ I am building Sbup in 7 Agile sprints so every piece gets tested on real folders
 | :--- | :--- | :--- |
 | **Sprint 0** | Failure audit, v2 file/action contracts, 10-crate Rust workspace, pure-Rust 4,096-vocab tokenizer & text cleaner | **Done** (`100%` parity with Python golden vectors) |
 | **Sprint 1** | Windows path firewall, hash-locked dry-run plans, one-click undo journal, fast hybrid document search, smart duplicate finder, CLI runner, 16-attack red-team suite | **Done** (`23 / 23` Rust tests, `0` warnings, `16 / 16` attacks blocked) |
-| **Sprint 2** | 8-category modern document sorter + `<10 s` local "Teach It My Folders" trainer + learning from corrections | Next |
-| **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin default + optional read-only helper), full Office/PDF extractors, Windows built-in OCR, 3-line extractive file summary | Planned |
+| **Sprint 2** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.8%` 8-type / `96.3%` confident auto-route / `96.3%` modern digital) |
+| **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin default + optional read-only helper), full Office/PDF extractors, Windows built-in OCR, 3-line extractive file summary | Next |
 | **Sprint 4** | Pure-Rust command model (`~4.2M` INT8 Slot-ID decoder for English, Bisaya, Tagalog, and Taglish + 2-step find-and-move) | Planned |
 | **Sprint 5** | Pure-Rust desktop window UI (`iced` / `eframe` over `sbup-api`, `<200 MB` RAM target) | Planned |
 | **Sprint 6** | Expanded 24+ attack red-team suite, polish, and portable Windows `.exe` release | Planned |
@@ -30,11 +30,18 @@ I am building Sbup in 7 Agile sprints so every piece gets tested on real folders
   3. Apply only runs when you pass that exact hash back, checks every file right before moving so mid-flight edits abort the whole batch, quarantines duplicates instead of deleting them, and logs every move to SQLite so one `undo` command puts every file back byte-for-byte.
 - **Windows path firewall:** Blocks `..` traversal, backslashes, NTFS Alternate Data Streams (`:stream`), Windows reserved device names (`CON`, `NUL`, `COM1`), trailing dots/spaces, open Office lock files (`~$`), live NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), and executable extensions on file open.
 - **Prompt airgap:** Document body text and search snippets never enter the command planner prompt, and delete commands are refused immediately.
+- **8-category modern document sorter (`sort`):** Sorts documents out of the box across 8 everyday groups (`Finance`, `Forms`, `Letters_and_Memos`, `Emails`, `Reports_and_School`, `Specs_and_Manuals`, `Slides_and_Media`, `Resumes`) trained from scratch on 8 public datasets (`HAMMALE/rvl_cdip_OCR`, `docling-project/DocLayNet-v1.2`, `naver-clova-ix/cord-v2`, `mychen76/invoices-and-receipts_ocr_v1`, `nielsr/funsd-layoutlmv3`, `corbt/enron-emails`, `InferencePrince555/Resume-Dataset`, and `fancyzhx/ag_news`). Strips software version strings (`v3.4.27`, `SDK 1.6.29`) and IP addresses so they never turn into fake future dates, preserves all office and image extensions, and leaves uncertain files untouched in place by default.
+- **"Teach It My Folders" (`teach`) & continual learning (`feedback`):** Learns any existing personal folder layout in pure Rust in milliseconds (`<10 s` target, zero Python or cloud calls, `<2 MB` `.safetensors`). Fixing one file via `feedback` updates the local model in `<5 ms` so the next similar file goes straight to your chosen folder, and undoing a batch sort automatically lowers confidence on the reverted mapping.
 
 ## Verified Numbers (Intel i5-1155G7, 4 Cores, No GPU, Windows 11)
 
-- **Workspace tests:** `23 / 23` passed (`0` compiler or Cargo warnings)
+- **Workspace tests:** `29 / 29` passed (`0` compiler or Cargo warnings, `16 / 16` Rust-vs-Python golden router parity cases passing)
 - **Red-team security checks blocked:** `16 / 16` (`100%`, including a live Windows `mklink /J` junction escape and zero unapproved file moves)
+- **Modern 8-Type Base Sorter (`3,206` held-out public docs: `1,773` archival OCR + `1,433` modern digital):**
+  - Overall 8-type accuracy: `88.77%` (`89.10%` Macro-F1, `0.0119` ECE)
+  - Confident auto-route precision (`>= 0.70`): `96.32%` (`17.84%` review rate)
+  - Modern digital slice (`DocLayNet`, `CORD-v2`, `FUNSD`, `Enron`, `Resumes`, `AG News`): `96.30%` accuracy (`98.89%` confident auto-route)
+  - Archival 1990s OCR slice (`RVL-CDIP`): `82.68%` accuracy (`93.61%` confident auto-route)
 - **400-file release benchmark (`sbup-cli bench --files 400`):**
   - Cold scan + index: `224.46 ms`
   - Warm re-scan (`0` changed files): `30.54 ms`
@@ -61,6 +68,9 @@ Run read-only scan, search, and duplicate checks on a folder (adding `--app-data
 .\target\release\sbup-cli.exe scan --root "C:\path\to\folder" --app-data-db
 .\target\release\sbup-cli.exe search --root "C:\path\to\folder" --query "invoice" --top-k 5 --app-data-db
 .\target\release\sbup-cli.exe dedup --root "C:\path\to\folder" --app-data-db
+.\target\release\sbup-cli.exe sort --root "C:\path\to\folder" --keep-names --app-data-db
+.\target\release\sbup-cli.exe teach --root "C:\path\to\folder" --app-data-db
+.\target\release\sbup-cli.exe feedback --root "C:\path\to\folder" --file "Inbox/doc.pdf" --folder "My_Project" --app-data-db
 ```
 
 Preview, apply, and undo a move:
@@ -80,8 +90,9 @@ Preview, apply, and undo a move:
 - `crates/sbup-extract`: Zero-handle-leak text, OpenXML, and selectable-text PDF extractor plus heading-aware chunker.
 - `crates/sbup-journal`: Content-hashed dry-run manifests (`MOVE`, `RENAME`, `QUARANTINE`, `TAG`), pre-flight TOCTOU verification, and SQLite undo journal (`rusqlite 0.44.0`).
 - `crates/sbup-index`: SQLite WAL + FTS5 + dynamic `sqlite-vec 0.1.9` (`vec_int8`) hybrid search and pure-Rust MinHash LSH + SpotSigs duplicate detector.
-- `crates/sbup-engine` & `crates/sbup-cli`: Airgapped engine coordinator, terminal runner, and 16-case red-team test suite.
-- `crates/sbup-router` & `crates/sbup-brain`: Ready crate shells for Sprints 2 and 4.
+- `crates/sbup-router`: Pure-Rust modern 8-type document sorter (`safetensors` NB-SVM/TF-IDF + 88d spatial + 4-layer 192-token layout encoder), `vX.Y.Z`-safe date extractor, `<10 s` personal folder trainer, and `<5 ms` SQLite `routing_feedback` continual learner.
+- `crates/sbup-engine` & `crates/sbup-cli`: Airgapped engine coordinator, terminal runner (`scan`, `search`, `dedup`, `teach`, `sort`, `feedback`, `plan-move`, `apply`, `undo`, `journal`, `bench`), and red-team + Sprint 2 integration test suites.
+- `crates/sbup-brain`: Ready crate shell for Sprint 4.
 
 ## License
 

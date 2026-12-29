@@ -1,0 +1,190 @@
+{
+  "zero_pretrained_weights": true,
+  "threads": 4,
+  "total_elapsed_s": 2494.34,
+  "dataset": {
+    "train": 14318,
+    "val": 3027,
+    "test": 3206,
+    "test_archival_ocr": 1773,
+    "test_modern_digital": 1433,
+    "sources": [
+      "HAMMALE/rvl_cdip_OCR",
+      "InferencePrince555/Resume-Dataset",
+      "corbt/enron-emails",
+      "docling-project/DocLayNet-v1.2",
+      "fancyzhx/ag_news",
+      "mychen76/invoices-and-receipts_ocr_v1",
+      "naver-clova-ix/cord-v2",
+      "nielsr/funsd-layoutlmv3"
+    ]
+  },
+  "linear_v2": {
+    "train_s": 147.35,
+    "temperature": 0.9778,
+    "val_ece_before": 0.0203,
+    "val_ece_after": 0.0194,
+    "manual_vs_scipy_max_diff": 6.198883056640625e-06,
+    "test_all": {
+      "n": 3206,
+      "accuracy": 0.8862,
+      "macro_f1": 0.889,
+      "ece": 0.0101,
+      "confident_count": 2622,
+      "confident_auto_route_acc": 0.9603,
+      "review_rate_pct": 18.22
+    },
+    "test_archival_ocr": {
+      "n": 1773,
+      "accuracy": 0.8263,
+      "macro_f1": 0.8421,
+      "ece": 0.0191,
+      "confident_count": 1277,
+      "confident_auto_route_acc": 0.9327,
+      "review_rate_pct": 27.98
+    },
+    "test_modern_digital": {
+      "n": 1433,
+      "accuracy": 0.9602,
+      "macro_f1": 0.948,
+      "ece": 0.0106,
+      "confident_count": 1345,
+      "confident_auto_route_acc": 0.9866,
+      "review_rate_pct": 6.14
+    }
+  },
+  "encoder_4l_v2": {
+    "param_count": 725775,
+    "d_model": 96,
+    "n_layers": 4,
+    "max_seq_len": 192,
+    "head_tail_window": [
+      144,
+      47
+    ],
+    "train_s": 2252.15,
+    "best_val_8type_acc": 0.7678,
+    "temperature": 0.9922,
+    "val_ece_before": 0.0259,
+    "val_ece_after": 0.0242,
+    "onnx_fp32_max_abs_diff": 9.5367431640625e-07,
+    "test_all": {
+      "n": 3206,
+      "accuracy": 0.7527,
+      "macro_f1": 0.7541,
+      "ece": 0.0268,
+      "confident_count": 2019,
+      "confident_auto_route_acc": 0.9148,
+      "review_rate_pct": 37.02
+    },
+    "test_archival_ocr": {
+      "n": 1773,
+      "accuracy": 0.6464,
+      "macro_f1": 0.672,
+      "ece": 0.0324,
+      "confident_count": 821,
+      "confident_auto_route_acc": 0.8453,
+      "review_rate_pct": 53.69
+    },
+    "test_modern_digital": {
+      "n": 1433,
+      "accuracy": 0.8842,
+      "macro_f1": 0.8493,
+      "ece": 0.0354,
+      "confident_count": 1198,
+      "confident_auto_route_acc": 0.9624,
+      "review_rate_pct": 16.4
+    }
+  },
+  "ensemble_v2": {
+    "linear_weight": 0.84,
+    "encoder_weight": 0.16,
+    "temperature": 0.9332,
+    "test_all": {
+      "n": 3206,
+      "accuracy": 0.8877,
+      "macro_f1": 0.891,
+      "ece": 0.0119,
+      "confident_count": 2634,
+      "confident_auto_route_acc": 0.9632,
+      "review_rate_pct": 17.84
+    },
+    "test_archival_ocr": {
+      "n": 1773,
+      "accuracy": 0.8268,
+      "macro_f1": 0.843,
+      "ece": 0.0228,
+      "confident_count": 1283,
+      "confident_auto_route_acc": 0.9361,
+      "review_rate_pct": 27.64
+    },
+    "test_modern_digital": {
+      "n": 1433,
+      "accuracy": 0.963,
+      "macro_f1": 0.9506,
+      "ece": 0.0134,
+      "confident_count": 1351,
+      "confident_auto_route_acc": 0.9889,
+      "review_rate_pct": 5.72
+    },
+    "per_class": [
+      {
+        "category": "finance_receipts",
+        "support": 478,
+        "recall": 0.9038,
+        "f1": 0.8972
+      },
+      {
+        "category": "forms_applications",
+        "support": 348,
+        "recall": 0.8103,
+        "f1": 0.821
+      },
+      {
+        "category": "letters_memos",
+        "support": 474,
+        "recall": 0.8713,
+        "f1": 0.8437
+      },
+      {
+        "category": "emails_messages",
+        "support": 349,
+        "recall": 0.9599,
+        "f1": 0.9738
+      },
+      {
+        "category": "reports_academic",
+        "support": 407,
+        "recall": 0.8722,
+        "f1": 0.869
+      },
+      {
+        "category": "specs_manuals",
+        "support": 269,
+        "recall": 0.8178,
+        "f1": 0.8765
+      },
+      {
+        "category": "slides_media",
+        "support": 536,
+        "recall": 0.8843,
+        "f1": 0.8697
+      },
+      {
+        "category": "resumes_profiles",
+        "support": 345,
+        "recall": 0.971,
+        "f1": 0.9767
+      }
+    ]
+  },
+  "artifact_sizes_mb": {
+    "encoder_v2.safetensors": 2.776,
+    "encoder_v2_config.json": 0.001,
+    "ensemble_config.json": 0.001,
+    "router_v2_fp32.onnx": 2.802,
+    "tfidf_v2.safetensors": 4.813,
+    "tfidf_v2_vocab.json": 1.243
+  },
+  "golden_parity_cases": 16
+}
