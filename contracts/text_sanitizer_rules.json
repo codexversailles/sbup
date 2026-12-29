@@ -1,0 +1,75 @@
+{
+  "schema_version": "1.0.0",
+  "target_pipeline": "sbup-rust-preindex",
+  "regex_engine_compatibility": "rust-regex-crate-linear-time",
+  "stage_order": [
+    "strip_repeated_headers_footers",
+    "strip_email_noise",
+    "dehyphenate_line_wraps",
+    "normalize_tables",
+    "collapse_whitespace"
+  ],
+  "dehyphenate_line_wraps": {
+    "enabled": true,
+    "pattern": "([A-Za-z]{2,})-\\r?\\n[ \\t]*([a-z]{2,})",
+    "preserve_prefixes": [
+      "anti",
+      "co",
+      "cross",
+      "ex",
+      "extra",
+      "high",
+      "inter",
+      "long",
+      "low",
+      "mid",
+      "multi",
+      "non",
+      "post",
+      "pre",
+      "re",
+      "self",
+      "semi",
+      "short",
+      "sub",
+      "well"
+    ]
+  },
+  "strip_email_noise": {
+    "enabled": true,
+    "drop_header_line_pattern": "(?i)^(?:message-id|mime-version|content-type|content-transfer-encoding|x-from|x-to|x-cc|x-bcc|x-folder|x-origin|x-filename|return-path|received|dkim-signature):[ \\t]*.*$",
+    "truncate_thread_marker_patterns": [
+      "(?i)^[ \\t]*-{2,}[ \\t]*original message[ \\t]*-{2,}[ \\t]*$",
+      "(?i)^[ \\t]*-{5,}[ \\t]*forwarded by[ \\t]+.*$",
+      "(?i)^[ \\t]*begin forwarded message:[ \\t]*$",
+      "(?i)^[ \\t]*on[ \\t]+.+wrote:[ \\t]*$"
+    ],
+    "drop_quote_line_pattern": "^[ \\t]*>+.*$"
+  },
+  "strip_repeated_headers_footers": {
+    "enabled": true,
+    "top_lines_window": 2,
+    "bottom_lines_window": 2,
+    "min_page_occurrences": 2,
+    "min_page_ratio": 0.5,
+    "max_line_length": 120,
+    "digit_normalization_pattern": "[0-9]+",
+    "standalone_page_number_pattern": "(?i)^[ \\t]*(?:page[ \\t]+[0-9]+(?:[ \\t]+of[ \\t]+[0-9]+)?|[-â€“â€”]?[ \\t]*[0-9]{1,4}[ \\t]*[-â€“â€”]?)[ \\t]*$"
+  },
+  "normalize_tables": {
+    "enabled": true,
+    "drop_border_line_pattern": "^[ \\t]*[+|â”€â”â•â”Œâ”â””â”˜â”œâ”¤â”¬â”´â”¼â•”â•—â•šâ•â• â•£â•¦â•©â•¬\\-=]{3,}[ \\t]*$",
+    "dot_leader_pattern": "[ \\t]*\\.{3,}[ \\t]*",
+    "dot_leader_replacement": " | ",
+    "column_gap_pattern": "[ \\t]{3,}|\\t+",
+    "column_gap_replacement": " | ",
+    "pipe_border_pattern": "^[ \\t]*[|â”‚â”ƒ][ \\t]*|[ \\t]*[|â”‚â”ƒ][ \\t]*$",
+    "pipe_cell_separator_pattern": "[ \\t]*[|â”‚â”ƒ][ \\t]*"
+  },
+  "collapse_whitespace": {
+    "enabled": true,
+    "trailing_spaces_pattern": "[ \\t]+$",
+    "excess_blank_lines_pattern": "\\n{3,}",
+    "excess_blank_lines_replacement": "\\n\\n"
+  }
+}

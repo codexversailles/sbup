@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.sbup/
+.sbup_quarantine/
+.janitor/
+.janitor_quarantine/
+*.db
+*.db-wal
+*.db-shm

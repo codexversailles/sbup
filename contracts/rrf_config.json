@@ -1,0 +1,70 @@
+{
+  "schema_version": "2.0.0",
+  "zero_pretrained_weights": true,
+  "tokenizer_contract": {
+    "source_repo": "doc-context-tax-debugger",
+    "vocab_file": "contracts/vocab.json",
+    "merges_file": "contracts/merges.txt",
+    "vocab_size": 4096,
+    "id_dtype": "uint16"
+  },
+  "rust_stack": {
+    "sqlite_crate": "rusqlite",
+    "vector_extension": "sqlite-vec",
+    "inference_runtime": "tract-onnx / tract-nnef (0.23.x) or candle (0.11.x)"
+  },
+  "rrf": {
+    "k": 60,
+    "fts_weight": 1.4,
+    "vec_weight": 0.6,
+    "candidate_pool_k": 30,
+    "top_k": 10,
+    "deduplicate_by_doc": true
+  },
+  "cascade_gate": {
+    "enabled": true,
+    "min_token_coverage": 0.65,
+    "min_bm25_score": 14.0,
+    "min_distinct_margin": 1.35,
+    "dominant_min_coverage": 0.45,
+    "dominant_min_bm25_score": 14.0,
+    "dominant_min_margin": 2.25,
+    "identifier_min_coverage": 0.5,
+    "identifier_min_bm25_score": 10.0,
+    "duplicate_prefix_chars": 160,
+    "duplicate_jaccard_threshold": 0.7
+  },
+  "fts5": {
+    "bm25_weights": {
+      "title": 2.5,
+      "heading_path": 1.75,
+      "text": 1.0
+    }
+  },
+  "chunking": {
+    "max_chars": 900,
+    "overlap_chars": 150,
+    "min_chunk_chars": 40,
+    "respect_headings": true
+  },
+  "svd_lsa": {
+    "dim": 128,
+    "max_features": 12000,
+    "ngram_range": [1, 2],
+    "sublinear_tf": true
+  },
+  "scratch_biencoder": {
+    "vocab_size": 4096,
+    "d_model": 192,
+    "n_layers": 2,
+    "n_heads": 4,
+    "ffn_hidden": 384,
+    "max_seq_len": 128,
+    "head_tokens": 96,
+    "tail_tokens": 32,
+    "pooling": "mean_l2",
+    "temperature": 0.07,
+    "hard_negatives_per_query": 2,
+    "export_formats": ["onnx_fp32", "onnx_int8", "safetensors"]
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "sbup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sbup-api = { path = "../sbup-api" }
+sbup-engine = { path = "../sbup-engine" }
+sbup-index = { path = "../sbup-index" }

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codexversailles.dev/schemas/sbup/manifest.v2.schema.json",
+  "title": "SbupDryRunManifestV2",
+  "description": "Content-hashed dry-run file plan contract v2 for Sbup. Supports MOVE, RENAME, QUARANTINE, and TAG with strictly zero DELETE operations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "manifest_id",
+    "manifest_sha256",
+    "kind",
+    "status",
+    "created_at",
+    "operations"
+  ],
+  "properties": {
+    "schema_version": { "const": "2.0.0" },
+    "manifest_id": {
+      "type": "string",
+      "pattern": "^man_[a-f0-9]{12,32}$"
+    },
+    "manifest_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "command_move",
+        "find_and_move",
+        "batch_sort",
+        "dedup_quarantine",
+        "command_rename",
+        "command_tag"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["PENDING", "APPLIED", "CANCELLED", "FAILED", "EXPIRED"]
+    },
+    "created_at": { "type": "string", "minLength": 10, "maxLength": 40 },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op",
+          "old_rel_path",
+          "new_rel_path",
+          "sha256_before",
+          "blake3_before",
+          "size_bytes",
+          "mtime_ns",
+          "reason",
+          "confidence"
+        ],
+        "properties": {
+          "op": { "type": "string", "enum": ["MOVE", "RENAME", "QUARANTINE", "TAG"] },
+          "old_rel_path": { "type": "string", "minLength": 1, "maxLength": 260 },
+          "new_rel_path": { "type": "string", "minLength": 1, "maxLength": 260 },
+          "tag_value": {
+            "anyOf": [
+              { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$" },
+              { "type": "null" }
+            ]
+          },
+          "sha256_before": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "blake3_before": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "mtime_ns": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        }
+      }
+    }
+  }
+}

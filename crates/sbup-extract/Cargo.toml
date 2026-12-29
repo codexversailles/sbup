@@ -1,0 +1,16 @@
+[package]
+name = "sbup-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+flate2.workspace = true
+regex.workspace = true
+sbup-api = { path = "../sbup-api" }
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

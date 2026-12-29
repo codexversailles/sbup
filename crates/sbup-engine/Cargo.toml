@@ -1,0 +1,22 @@
+[package]
+name = "sbup-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+sbup-api = { path = "../sbup-api" }
+sbup-contracts = { path = "../sbup-contracts" }
+sbup-extract = { path = "../sbup-extract" }
+sbup-index = { path = "../sbup-index" }
+sbup-journal = { path = "../sbup-journal" }
+sbup-ntfs = { path = "../sbup-ntfs" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zip.workspace = true

@@ -1,0 +1,73 @@
+{
+  "schema_version": "1.0.0",
+  "purpose": "Golden input/output contract vectors shared between Python bpe_tax.cleaners and Sbup Rust pre-index tests.",
+  "cases": [
+    {
+      "id": "dehyphen_basic_wrap",
+      "description": "Joins words broken across a PDF column wrap while leaving normal prose intact.",
+      "input": "The quarterly finan-\ncial report highlights infra-\nstructure investments.",
+      "expected_output": "The quarterly financial report highlights infrastructure investments."
+    },
+    {
+      "id": "dehyphen_indented_wrap",
+      "description": "Joins hyphenated wrap when the continuation line has leading indentation.",
+      "input": "Quarterly distribu-\n   tion margins improved.",
+      "expected_output": "Quarterly distribution margins improved."
+    },
+    {
+      "id": "dehyphen_preserve_compound_prefix",
+      "description": "Preserves true compound hyphenated prefixes across line wraps.",
+      "input": "The system runs a self-\ncontained audit with well-\nknown benchmarks.",
+      "expected_output": "The system runs a self-contained audit with well-known benchmarks."
+    },
+    {
+      "id": "dehyphen_preserve_numeric_and_caps",
+      "description": "Does not merge numeric ranges or capitalized tokens broken at a hyphen.",
+      "input": "Fiscal years 2024-\n2025 covered ISO-\n9001 controls.",
+      "expected_output": "Fiscal years 2024-\n2025 covered ISO-\n9001 controls."
+    },
+    {
+      "id": "email_enron_headers_and_forward",
+      "description": "Strips Enron X-* / MIME headers and truncates forwarded chain boilerplate.",
+      "input": "Message-ID: <18782981.1075855378110.JavaMail.evans@thyme>\nMime-Version: 1.0\nContent-Type: text/plain; charset=us-ascii\nX-From: Allen, Phillip K.\nX-To: Belden, Tim\nX-Folder: \\Phillip_Allen_Jan2002_1\\Allen, Phillip K.\\'Sent Mail\nX-Origin: Allen-P\nX-FileName: pallen (Non-Privileged).pst\n\nHere is our forecast for West power.\n\n---------------------- Forwarded by Phillip K Allen/HOU/ECT on 05/14/2001 ---------------------------\nFrom: John Doe\nOld quoted schedule attached.",
+      "expected_output": "Here is our forecast for West power."
+    },
+    {
+      "id": "email_quote_chain_and_original_message",
+      "description": "Removes nested > quote lines and -----Original Message----- reply chains.",
+      "input": "Approved. Ship the updated contract by Friday.\n\n> Can you confirm the pricing tier?\n>> Earlier draft had 12% margin.\n\n-----Original Message-----\nFrom: Legal\nSent: Monday\nPlease review.",
+      "expected_output": "Approved. Ship the updated contract by Friday."
+    },
+    {
+      "id": "pdf_repeated_headers_and_footers",
+      "description": "Removes running headers and digit-normalized page footers repeated across pages.",
+      "pages": [
+        "FIRST FINANCIAL BANKSHARES 2002 ANNUAL REPORT\nRevenue increased 11.4% year over year.\nPage 1 of 3",
+        "FIRST FINANCIAL BANKSHARES 2002 ANNUAL REPORT\nNet income reached $34.2 million.\nPage 2 of 3",
+        "FIRST FINANCIAL BANKSHARES 2002 ANNUAL REPORT\nTotal assets grew to $2.04 billion.\nPage 3 of 3"
+      ],
+      "expected_output": "Revenue increased 11.4% year over year.\n\nNet income reached $34.2 million.\n\nTotal assets grew to $2.04 billion."
+    },
+    {
+      "id": "table_ascii_box_and_pipes",
+      "description": "Drops ASCII box-drawing border lines and compacts padded pipe table cells.",
+      "input": "+---------------+----------+----------+\n| Segment       |   2023   |   2024   |\n+---------------+----------+----------+\n| Cloud Ops     |   $14.2M |   $19.8M |\n| Data Platform |    $8.1M |   $12.4M |\n+---------------+----------+----------+",
+      "expected_output": "Segment | 2023 | 2024\nCloud Ops | $14.2M | $19.8M\nData Platform | $8.1M | $12.4M"
+    },
+    {
+      "id": "table_dot_leaders_and_wide_gaps",
+      "description": "Normalizes financial dot leaders and wide space-padded columns into compact pipes.",
+      "input": "Total Revenue ....................... $128,400\nOperating Expense ...................  $91,250\nRegion          Q1 Revenue      Q2 Revenue\nNorth America   $44,200         $48,900",
+      "expected_output": "Total Revenue | $128,400\nOperating Expense | $91,250\nRegion | Q1 Revenue | Q2 Revenue\nNorth America | $44,200 | $48,900"
+    },
+    {
+      "id": "combined_messy_multipage_document",
+      "description": "Applies all four cleaners together on a multi-page financial memo with tables and wraps.",
+      "pages": [
+        "ACME CORP CONFIDENTIAL\nThe board approved the restructur-\ning plan for Q4.\n+----------+--------+\n| Metric   | Value  |\n+----------+--------+\n| EBITDA   | $42.5M |\n+----------+--------+\nPage 1 of 2",
+        "ACME CORP CONFIDENTIAL\nCash flow guidance remains un-\nchanged after closing.\nTotal Cash ................. $18.2M\nPage 2 of 2"
+      ],
+      "expected_output": "The board approved the restructuring plan for Q4.\nMetric | Value\nEBITDA | $42.5M\n\nCash flow guidance remains unchanged after closing.\nTotal Cash | $18.2M"
+    }
+  ]
+}
