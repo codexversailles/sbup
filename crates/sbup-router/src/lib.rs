@@ -17,7 +17,7 @@ pub use base_model::{BaseModernRouter, BasePrediction, discover_default_router_v
 pub use dates_and_slugs::{
     MIN_VALID_YEAR, REVIEW_FOLDER, RoutePlanInput, build_route_plan, current_utc_year,
     disambiguate_batch_destinations, extract_iso_date, extract_title_slug, has_sufficient_text,
-    infer_safe_extension,
+    infer_safe_extension, is_sortable_document_path,
 };
 pub use features::{
     STRUCT_DIM, extract_head_zone_text, extract_structural_features, ocr_boxes_to_paragraphs,

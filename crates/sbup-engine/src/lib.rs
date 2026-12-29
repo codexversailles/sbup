@@ -26,7 +26,8 @@ use sbup_router::{
     BaseModernRouter, HybridDocumentRouter, HybridRouterConfig, PersonalFolderRouter,
     PersonalTrainConfig, PersonalTrainReport, PersonalTrainingSample, RouterError, SortPreviewRow,
     current_utc_year, default_personal_model_dir, discover_default_router_v2_dir,
-    export_dry_run_csv, has_sufficient_text, insert_routing_feedback_row, parent_folder_of_rel,
+    export_dry_run_csv, has_sufficient_text, insert_routing_feedback_row,
+    is_sortable_document_path, parent_folder_of_rel,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -70,6 +71,7 @@ pub struct SortPlanOutcome {
     pub personal_routed_count: usize,
     pub review_count: usize,
     pub unchanged_in_place_count: usize,
+    pub skipped_non_doc_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -617,6 +619,7 @@ impl SbupEngine {
         let all_existing: HashSet<String> = store.list_inventory_paths(".")?.into_iter().collect();
 
         let mut rows: Vec<SortPreviewRow> = Vec::with_capacity(docs.len());
+        let mut skipped_non_doc_count = 0usize;
         {
             let mut guard = router_lock
                 .lock()
@@ -628,6 +631,10 @@ impl SbupEngine {
                 guard.set_config(cfg);
             }
             for d in &docs {
+                if !is_sortable_document_path(&d.rel_path) {
+                    skipped_non_doc_count += 1;
+                    continue;
+                }
                 let row = guard.route_document(&d.rel_path, &d.content_hash, &d.text, None, None)?;
                 rows.push(row);
             }
@@ -714,6 +721,7 @@ impl SbupEngine {
             personal_routed_count,
             review_count,
             unchanged_in_place_count,
+            skipped_non_doc_count,
         })
     }
 

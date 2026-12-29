@@ -455,6 +455,7 @@ name = "sbup-cli"
 version = "0.1.0"
 dependencies = [
  "sbup-api",
+ "sbup-contracts",
  "sbup-engine",
  "sbup-index",
  "sbup-router",

@@ -715,10 +715,11 @@ impl PersonalFolderRouter {
         let best_cos = cosines[best_idx];
         let margin = best_logit - second_logit;
         let mut conf = best_prob as f32;
-        if best_cos < 0.14 {
-            conf = conf.min(0.50);
-        } else if self.doc_counts[best_idx] == 1 && best_cos < 0.24 {
-            conf = conf.min(0.55);
+        if best_cos < 0.30 {
+            let cap = ((best_cos.max(0.0) / 0.30) * 0.62).min(0.62);
+            conf = conf.min(cap);
+        } else if self.doc_counts[best_idx] == 1 && best_cos < 0.35 {
+            conf = conf.min(0.60);
         }
 
         Some(PersonalPrediction {

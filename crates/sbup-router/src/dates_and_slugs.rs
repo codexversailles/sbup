@@ -499,6 +499,51 @@ fn base_category_slug(cat: BaseCategory) -> &'static str {
     }
 }
 
+pub fn is_sortable_document_path(rel_path: &str) -> bool {
+    let base = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if base.is_empty() || base == "desktop.ini" || base == "thumbs.db" || base.starts_with("~$") {
+        return false;
+    }
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    ALLOWED_DOCUMENT_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn preserve_safe_original_filename(old_path: &str, ext: &str) -> Result<String, RouterError> {
+    let raw_name = Path::new(old_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cleaned_stem = Path::new(raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document")
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c == ' ');
+    let candidate = format!("{cleaned_stem}.{ext}");
+    let fits_schema = candidate.len() <= 125
+        && candidate
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-'));
+    if fits_schema && validate_relative_path(&candidate, ResolveOptions::default()).is_ok() {
+        Ok(candidate)
+    } else {
+        Ok(sanitize_filename_slug(cleaned_stem, ext, 84)?)
+    }
+}
+
 pub fn build_route_plan(input: RoutePlanInput<'_>) -> Result<RoutePlanV2, RouterError> {
     let ext = infer_safe_extension(input.old_path);
     let (ok_text, _) = has_sufficient_text(input.text, input.min_alpha_chars);
@@ -511,7 +556,7 @@ pub fn build_route_plan(input: RoutePlanInput<'_>) -> Result<RoutePlanV2, Router
 
     if !ok_text {
         let safe_name = if input.keep_original_names {
-            sanitize_filename_slug(original_stem, &ext, 72)?
+            preserve_safe_original_filename(input.old_path, &ext)?
         } else {
             let safe_stem_full = sanitize_filename_slug(original_stem, &ext, 40)?;
             let stem_only = safe_stem_full
@@ -557,7 +602,7 @@ pub fn build_route_plan(input: RoutePlanInput<'_>) -> Result<RoutePlanV2, Router
         .unwrap_or_else(|_| REVIEW_FOLDER.to_string());
 
     let suggested_filename = if input.keep_original_names {
-        sanitize_filename_slug(original_stem, &ext, 84)?
+        preserve_safe_original_filename(input.old_path, &ext)?
     } else {
         let cat_slug = base_category_slug(input.base_category);
         let slug = extract_title_slug(

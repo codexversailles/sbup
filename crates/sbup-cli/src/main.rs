@@ -304,40 +304,108 @@ fn run_cli() -> Result<(), String> {
         "sort" => {
             let eng = open_engine_from_args(rest)?;
             let subpath = flag_value(rest, "--subpath").unwrap_or_else(|| ".".to_string());
+            let show_all = has_flag(rest, "--all");
+            let keep_names = has_flag(rest, "--keep-names");
             let opts = SortPlanOptions {
                 create_manifest: has_flag(rest, "--plan"),
-                keep_original_names: has_flag(rest, "--keep-names"),
+                keep_original_names: keep_names,
                 stage_review_queue: has_flag(rest, "--stage-review-queue"),
                 csv_out: flag_value(rest, "--csv").map(PathBuf::from),
             };
             let out = eng
                 .propose_sort_plan(&subpath, opts)
                 .map_err(|e| e.to_string())?;
-            println!(
-                "Sort preview ({} file(s) | auto={} [personal={}] | needs_review={} | already_in_place={} | base_model={})",
-                out.rows.len(),
-                out.auto_routed_count,
-                out.personal_routed_count,
-                out.review_count,
-                out.unchanged_in_place_count,
-                eng.has_base_router(),
-            );
+
+            let mut to_move: std::collections::BTreeMap<String, Vec<(String, String, f32, bool)>> =
+                std::collections::BTreeMap::new();
+            let mut needs_review: Vec<(String, f32, String)> = Vec::new();
+            let mut in_place_count = 0usize;
+
             for r in &out.rows {
-                let dt = r.plan.iso_date.as_deref().unwrap_or("undated");
-                let flag = if r.plan.needs_review { "REVIEW" } else { "AUTO  " };
+                let cur_parent = r
+                    .old_path
+                    .rsplit_once('/')
+                    .map(|(p, _)| p)
+                    .unwrap_or("");
+                let file_name = r
+                    .old_path
+                    .rsplit_once('/')
+                    .map(|(_, f)| f)
+                    .unwrap_or(&r.old_path);
+                let same_folder = cur_parent.eq_ignore_ascii_case(&r.plan.target_folder);
+                if same_folder && (keep_names || r.old_path.eq_ignore_ascii_case(&r.proposed_path)) {
+                    in_place_count += 1;
+                    if !show_all {
+                        continue;
+                    }
+                }
+                if r.plan.needs_review {
+                    let why = if r.plan.confidence <= 0.001 {
+                        "empty or image/scan (needs OCR)".to_string()
+                    } else {
+                        "unsure".to_string()
+                    };
+                    needs_review.push((file_name.to_string(), r.plan.confidence * 100.0, why));
+                } else {
+                    let is_personal =
+                        r.plan.route_source == sbup_contracts::RouteSource::PersonalTrainer;
+                    to_move
+                        .entry(r.plan.target_folder.clone())
+                        .or_default()
+                        .push((
+                            file_name.to_string(),
+                            r.plan.suggested_filename.clone(),
+                            r.plan.confidence * 100.0,
+                            is_personal,
+                        ));
+                }
+            }
+
+            let move_total: usize = to_move.values().map(Vec::len).sum();
+            println!("\n=== Sbup Sort Preview (read-only, 0 files moved) ===");
+            println!(
+                "  Documents checked : {}",
+                out.rows.len()
+            );
+            println!("  Ready to move     : {}", move_total);
+            println!("  Already in place  : {} (hidden; pass --all to list)", in_place_count);
+            println!("  Left untouched    : {} (needs review)", needs_review.len());
+            if out.skipped_non_doc_count > 0 {
                 println!(
-                    "  [{}] {:>5.1}% | {:?} | {} | {} -> {}",
-                    flag,
-                    r.plan.confidence * 100.0,
-                    r.plan.route_source,
-                    dt,
-                    r.old_path,
-                    r.proposed_path,
+                    "  Ignored non-docs  : {} (desktop.ini, shortcuts, archives)",
+                    out.skipped_non_doc_count
                 );
             }
+
+            if !to_move.is_empty() {
+                println!("\nProposed Moves (grouped by destination folder):");
+                for (folder, items) in &to_move {
+                    println!("\n  -> {}/  ({} file(s))", folder, items.len());
+                    for (src_name, dst_name, pct, is_personal) in items {
+                        let tag = if *is_personal { "learned" } else { "built-in" };
+                        if src_name.eq_ignore_ascii_case(dst_name) {
+                            println!("     - {}  ({:.0}%, {})", src_name, pct, tag);
+                        } else {
+                            println!("     - {}  ->  {}  ({:.0}%, {})", src_name, dst_name, pct, tag);
+                        }
+                    }
+                }
+            }
+
+            if !needs_review.is_empty() {
+                println!("\nNeeds Review (stayed where they are):");
+                for (name, pct, why) in &needs_review {
+                    if *pct > 0.1 {
+                        println!("  - {}  ({:.0}%, {})", name, pct, why);
+                    } else {
+                        println!("  - {}  ({})", name, why);
+                    }
+                }
+            }
+
             if let Some(m) = out.manifest {
                 println!(
-                    "Dry-run batch_sort manifest: id={} sha256={} ops={}",
+                    "\nDry-run plan saved (nothing moved yet):\n  manifest : {}\n  sha256   : {}\n  moves    : {}",
                     m.manifest_id,
                     m.manifest_sha256,
                     m.operations.len()

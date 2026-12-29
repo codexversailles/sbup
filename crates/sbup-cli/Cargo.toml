@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 sbup-api = { path = "../sbup-api" }
+sbup-contracts = { path = "../sbup-contracts" }
 sbup-engine = { path = "../sbup-engine" }
 sbup-index = { path = "../sbup-index" }
 sbup-router = { path = "../sbup-router" }
