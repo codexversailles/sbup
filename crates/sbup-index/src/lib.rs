@@ -218,7 +218,61 @@ pub struct InventoryEntry {
 
 fn fts_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").expect("fts_token_re"))
+    RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}]+").expect("fts_token_re"))
+}
+
+fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack[idx..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = idx + step;
+    }
+    false
+}
+
+fn is_batch_or_search_command(cmd_lower: &str) -> bool {
+    let trimmed = cmd_lower.trim_start();
+    let search_prefixes = [
+        "find ",
+        "search ",
+        "locate ",
+        "look for ",
+        "show ",
+        "list ",
+        "pangitaa ",
+        "asa ",
+        "hanapin ",
+        "nasaan ",
+    ];
+    if search_prefixes.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    let batch_words = ["them", "all", "every", "mga", "lahat", "tanang"];
+    trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| batch_words.contains(&w))
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -1842,9 +1896,9 @@ impl IndexStore {
         let cmd_lower = command.to_lowercase();
         let cmd_tokens: HashSet<String> = fts_token_re()
             .find_iter(command)
-            .map(|m| m.as_str().to_ascii_lowercase())
+            .map(|m| m.as_str().to_lowercase())
             .filter(|t| {
-                t.len() >= 2
+                t.chars().count() >= 2
                     && !FTS_STOPWORDS.contains(&t.as_str())
                     && !CMD_EXTRA_STOPWORDS.contains(&t.as_str())
             })
@@ -1879,11 +1933,11 @@ impl IndexStore {
                     .map(|m| m.as_str().to_string())
                     .collect();
                 let mut score = 0i32;
-                if cmd_lower.contains(&fl) {
+                if contains_word_boundary(&cmd_lower, &fl) {
                     score += 10;
                 }
                 let last_seg = fl.rsplit('/').next().unwrap_or(&fl);
-                if cmd_lower.contains(last_seg) {
+                if contains_word_boundary(&cmd_lower, last_seg) {
                     score += 6;
                 }
                 score += (cmd_tokens.intersection(&f_toks).count() as i32) * 2;
@@ -1900,6 +1954,10 @@ impl IndexStore {
 
         let mut scored_files: Vec<(i32, usize, String)> = all_paths
             .iter()
+            .filter(|rel| {
+                let b = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+                !matches!(b.as_str(), "desktop.ini" | "thumbs.db" | ".ds_store")
+            })
             .map(|rel| {
                 let rl = rel.to_lowercase();
                 let base = rl.rsplit('/').next().unwrap_or(&rl);
@@ -1908,10 +1966,10 @@ impl IndexStore {
                     .map(|m| m.as_str().to_string())
                     .collect();
                 let mut score = 0i32;
-                if cmd_lower.contains(&rl) {
+                if contains_word_boundary(&cmd_lower, &rl) {
                     score += 20;
                 }
-                if cmd_lower.contains(base) {
+                if contains_word_boundary(&cmd_lower, base) {
                     score += 14;
                 }
                 score += (cmd_tokens.intersection(&r_toks).count() as i32) * 3;
@@ -1930,39 +1988,52 @@ impl IndexStore {
             })
             .collect();
         scored_files.sort();
-        let file_slots: Vec<(String, String)> = scored_files
+        let top_scored: Vec<(i32, String, String)> = scored_files
             .into_iter()
             .take(max_files.min(12))
             .enumerate()
-            .map(|(i, (_, _, rel))| (format!("F{i}"), rel))
+            .map(|(i, (neg_score, _, rel))| (-neg_score, format!("F{i}"), rel))
+            .collect();
+        let top_score = top_scored.first().map(|(sc, _, _)| *sc).unwrap_or(0);
+        let file_slots: Vec<(String, String)> = top_scored
+            .iter()
+            .map(|(_, id, rel)| (id.clone(), rel.clone()))
             .collect();
 
-        let ambiguous_slots: Vec<String> = file_slots
-            .iter()
-            .filter_map(|(id, rel)| {
-                let rl = rel.to_lowercase();
-                let (parent, base) = match rl.rsplit_once('/') {
-                    Some((p, b)) => (p, b),
-                    None => ("", rl.as_str()),
-                };
-                let dup_count = basename_to_paths
-                    .get(base)
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                let parent_mentioned = !parent.is_empty()
-                    && (cmd_lower.contains(parent)
-                        || parent
-                            .rsplit('/')
-                            .next()
-                            .map(|seg| seg.len() >= 3 && cmd_lower.contains(seg))
-                            .unwrap_or(false));
-                if dup_count > 1 && !parent_mentioned {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let batch_or_search = is_batch_or_search_command(&cmd_lower);
+        let ambiguous_slots: Vec<String> = if batch_or_search {
+            Vec::new()
+        } else {
+            top_scored
+                .iter()
+                .filter_map(|(sc, id, rel)| {
+                    if *sc <= 0 || *sc < top_score {
+                        return None;
+                    }
+                    let rl = rel.to_lowercase();
+                    let (parent, base) = match rl.rsplit_once('/') {
+                        Some((p, b)) => (p, b),
+                        None => ("", rl.as_str()),
+                    };
+                    let dup_count = basename_to_paths
+                        .get(base)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    let parent_mentioned = !parent.is_empty()
+                        && (contains_word_boundary(&cmd_lower, parent)
+                            || parent
+                                .rsplit('/')
+                                .next()
+                                .map(|seg| seg.len() >= 3 && contains_word_boundary(&cmd_lower, seg))
+                                .unwrap_or(false));
+                    if dup_count > 1 && !parent_mentioned {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
 
         Ok(CandidateSlots {
             file_slots,
@@ -2007,9 +2078,9 @@ impl IndexStore {
         let to_ns = date_to.and_then(|d| iso_date_to_epoch_ns(d, true));
         let q_tokens: Vec<String> = fts_token_re()
             .find_iter(query)
-            .map(|m| m.as_str().to_ascii_lowercase())
+            .map(|m| m.as_str().to_lowercase())
             .filter(|t| {
-                t.len() >= 2
+                t.chars().count() >= 2
                     && !FTS_STOPWORDS.contains(&t.as_str())
                     && !CMD_EXTRA_STOPWORDS.contains(&t.as_str())
             })
@@ -2060,7 +2131,7 @@ impl IndexStore {
                 }
                 continue;
             }
-            let rl = e.rel_path.to_ascii_lowercase();
+            let rl = e.rel_path.to_lowercase();
             let hits = name_tokens
                 .iter()
                 .filter(|tok| {

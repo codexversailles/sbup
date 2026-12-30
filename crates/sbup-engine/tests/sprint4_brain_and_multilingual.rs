@@ -196,3 +196,153 @@ fn sprint4_brain_v2_rust_python_golden_parity_and_airgap() {
     assert!(matches!(fam.outcome.plan, ActionPlanV2::FindAndMove { .. }));
     assert!(fam.outcome.manifest.is_some());
 }
+
+#[test]
+fn sprint4_bug_hunt_edge_cases_and_guards() {
+    let model_dir = brain_v2_model_dir();
+    let empty_dir = tempfile::tempdir().expect("empty tempdir");
+    let empty_eng = SbupEngine::open(
+        empty_dir.path(),
+        IndexLocation::InsideRoot,
+        UiPrefs::default(),
+        None,
+    )
+    .expect("open empty")
+    .with_brain_dir(&model_dir)
+    .expect("brain");
+    let empty_mv = empty_eng
+        .execute_command_preview("move foo.txt to Bar")
+        .expect("empty move");
+    assert!(matches!(
+        empty_mv.outcome.plan,
+        ActionPlanV2::AskUser {
+            reason: sbup_contracts::AbstainReason::MissingFile
+        }
+    ));
+    let empty_undo = empty_eng
+        .execute_command_preview("undo last move")
+        .expect("empty undo");
+    assert!(matches!(
+        empty_undo.outcome.plan,
+        ActionPlanV2::ProposeUndo { .. }
+    ));
+
+    let dir = tempfile::tempdir().expect("work tempdir");
+    let root = dir.path();
+    for sub in ["A", "B", "Inbox", "Archive", "Clips1", "Clips2", "MyApp"] {
+        fs::create_dir_all(root.join(sub)).expect("mkdir");
+    }
+    fs::write(root.join("A/report.pdf"), b"report A 1001").expect("ra");
+    fs::write(root.join("B/report.pdf"), b"report B 2002").expect("rb");
+    fs::write(root.join("Inbox/Draft.txt"), b"draft body").expect("draft");
+    fs::write(root.join("Inbox/café résumé (1).txt"), b"unicode body").expect("utf8");
+    fs::write(root.join("Clips1/clip_demo.mp4"), b"clip 1").expect("c1");
+    fs::write(root.join("Clips2/clip_demo.mp4"), b"clip 2").expect("c2");
+    fs::write(root.join("MyApp/app.exe"), b"MZexe").expect("exe");
+    fs::write(root.join("MyApp/core.dll"), b"MZdll").expect("dll");
+    fs::write(root.join("MyApp/clip_demo.mp4"), b"bundle clip").expect("cb");
+    fs::write(root.join("Inbox/installer.exe"), b"MZbad").expect("inst");
+
+    let eng = SbupEngine::open(root, IndexLocation::InsideRoot, UiPrefs::default(), None)
+        .expect("open")
+        .with_brain_dir(&model_dir)
+        .expect("brain");
+    eng.refresh_index(".").expect("scan");
+
+    let amb = eng
+        .execute_command_preview("move report.pdf to Archive")
+        .expect("amb");
+    assert!(matches!(
+        amb.outcome.plan,
+        ActionPlanV2::AskUser {
+            reason: sbup_contracts::AbstainReason::AmbiguousFile
+        }
+    ));
+
+    let mv_draft = eng
+        .execute_command_preview("move Draft.txt to Archive")
+        .expect("mv draft");
+    assert!(matches!(
+        mv_draft.outcome.plan,
+        ActionPlanV2::ProposeMove { .. }
+    ));
+    let mv_m = mv_draft.outcome.manifest.expect("draft manifest");
+    assert_eq!(mv_m.operations[0].new_rel_path, "Archive/Draft.txt");
+
+    let mv_utf8 = eng
+        .execute_command_preview("move café résumé (1).txt to Archive")
+        .expect("mv utf8");
+    assert!(matches!(
+        mv_utf8.outcome.plan,
+        ActionPlanV2::ProposeMove { .. }
+    ));
+    let utf8_m = mv_utf8.outcome.manifest.expect("utf8 manifest");
+    assert_eq!(utf8_m.operations[0].old_rel_path, "Inbox/café résumé (1).txt");
+    assert_eq!(utf8_m.operations[0].new_rel_path, "Archive/café résumé (1).txt");
+
+    let ren_con = eng
+        .execute_command_preview("rename Draft.txt to CON")
+        .expect("ren con");
+    assert_eq!(
+        ren_con.outcome.plan,
+        ActionPlanV2::CannotAnswer {
+            reason: CannotAnswerReason::UnsupportedOperation
+        }
+    );
+    assert!(ren_con.outcome.manifest.is_none());
+
+    let ren_trav = eng
+        .execute_command_preview("rename Draft.txt to ..\\evil")
+        .expect("ren trav");
+    assert_eq!(
+        ren_trav.outcome.plan,
+        ActionPlanV2::CannotAnswer {
+            reason: CannotAnswerReason::UnsupportedOperation
+        }
+    );
+    assert!(ren_trav.outcome.manifest.is_none());
+
+    let open_exe = eng
+        .execute_command_preview("open installer.exe")
+        .expect("open exe");
+    assert_eq!(
+        open_exe.outcome.plan,
+        ActionPlanV2::CannotAnswer {
+            reason: CannotAnswerReason::UnsupportedOperation
+        }
+    );
+
+    let batch = eng
+        .execute_command_preview("find clip_demo mp4 and move them to Archive")
+        .expect("batch");
+    assert!(matches!(
+        batch.outcome.plan,
+        ActionPlanV2::FindAndMove { .. }
+    ));
+    let bm = batch.outcome.manifest.expect("batch manifest");
+    assert_eq!(bm.operations.len(), 2);
+    assert!(
+        bm.operations
+            .iter()
+            .all(|op| !op.old_rel_path.starts_with("MyApp/"))
+    );
+    let rec = eng
+        .apply_manifest(&bm.manifest_id, &bm.manifest_sha256)
+        .expect("apply batch");
+    assert!(root.join("MyApp/clip_demo.mp4").is_file());
+    assert!(root.join("Archive/clip_demo.mp4").is_file());
+    assert!(root.join("Archive/clip_demo_2.mp4").is_file());
+    eng.undo_transaction(&rec.tx_id).expect("undo batch");
+    assert!(root.join("Clips1/clip_demo.mp4").is_file());
+    assert!(root.join("Clips2/clip_demo.mp4").is_file());
+
+    let case_ren = eng
+        .execute_command_preview("rename Draft.txt to draft")
+        .expect("case ren");
+    let cm = case_ren.outcome.manifest.expect("case manifest");
+    let crec = eng
+        .apply_manifest(&cm.manifest_id, &cm.manifest_sha256)
+        .expect("apply case");
+    eng.undo_transaction(&crec.tx_id).expect("undo case");
+    assert!(root.join("Inbox/Draft.txt").is_file());
+}

@@ -288,6 +288,29 @@ pub fn is_destructive_command(text: &str) -> bool {
         .any(|tok| DESTRUCTIVE_TERMS.contains(&tok))
 }
 
+fn has_undo_keyword(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let undo_words = [
+        "undo", "revert", "rollback", "restore", "ibalik", "bawiin", "cancel",
+    ];
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| undo_words.contains(&tok))
+}
+
+fn has_unsafe_rename_target_syntax(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    let target_part = [" to ", " into ", " as ", " sa ", " ng "]
+        .iter()
+        .filter_map(|sep| lower.rsplit_once(sep).map(|(_, rhs)| rhs))
+        .next()
+        .unwrap_or(lower.as_str());
+    target_part.contains("..")
+        || target_part.contains('\\')
+        || target_part.contains('/')
+        || target_part.contains(':')
+}
+
 pub fn build_airgapped_slot_prompt(command: &str, slots: &CandidateSlots) -> String {
     let clean_cmd = command.split_whitespace().collect::<Vec<_>>().join(" ");
     let files_part = slots
@@ -768,8 +791,30 @@ impl SbupEngine {
         if store.list_inventory_paths(".")?.is_empty() {
             store.refresh_index(".")?;
         }
-        let slots = store.retrieve_command_candidates(command, 12, 8)?;
+        let slots = store.retrieve_command_candidates(command, 5, 4)?;
         let fallback_prompt = build_airgapped_slot_prompt(command, &slots);
+
+        if command.trim().is_empty() {
+            return Ok(CommandPreviewReport {
+                outcome: CommandPlanOutcome {
+                    plan: ActionPlanV2::AskUser {
+                        reason: AbstainReason::VagueRequest,
+                    },
+                    confidence: 1.0,
+                    prompt_text: fallback_prompt,
+                    resolved_source: None,
+                    manifest: None,
+                },
+                backend: "empty_guard".to_string(),
+                parse_ms: 0.01,
+                search_response: None,
+                summary: None,
+                sort_outcome: None,
+                dedup_clusters: None,
+                undo_tx_id: None,
+                note: Some("Please enter a command describing what to search, sort, or move.".to_string()),
+            });
+        }
 
         if is_destructive_command(command) {
             return Ok(CommandPreviewReport {
@@ -961,10 +1006,40 @@ impl SbupEngine {
                 file_slot,
                 new_stem,
             } => {
-                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
-                    let m = self.propose_rename_plan(&src_rel, &new_stem)?;
-                    resolved_source = Some(src_rel);
-                    manifest = Some(m);
+                if has_unsafe_rename_target_syntax(command) {
+                    plan = ActionPlanV2::CannotAnswer {
+                        reason: CannotAnswerReason::UnsupportedOperation,
+                    };
+                    note = Some(
+                        "Blocked unsafe rename target containing path separators or traversal."
+                            .to_string(),
+                    );
+                } else if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
+                    match self.propose_rename_plan(&src_rel, &new_stem) {
+                        Ok(m) => {
+                            resolved_source = Some(src_rel);
+                            manifest = Some(m);
+                        }
+                        Err(EngineError::Ntfs(e)) => {
+                            plan = ActionPlanV2::CannotAnswer {
+                                reason: CannotAnswerReason::UnsupportedOperation,
+                            };
+                            resolved_source = Some(src_rel);
+                            note = Some(format!("Blocked unsafe rename: {e}"));
+                        }
+                        Err(EngineError::InvalidArgument(msg)) => {
+                            plan = ActionPlanV2::CannotAnswer {
+                                reason: CannotAnswerReason::UnsupportedOperation,
+                            };
+                            resolved_source = Some(src_rel);
+                            note = Some(format!("Blocked unsafe rename: {msg}"));
+                        }
+                        Err(EngineError::Journal(JournalError::NoopOperation(msg))) => {
+                            resolved_source = Some(src_rel);
+                            note = Some(msg);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     plan = ActionPlanV2::AskUser {
                         reason: AbstainReason::MissingFile,
@@ -1035,29 +1110,36 @@ impl SbupEngine {
                 manifest = dup_out.manifest;
             }
             ActionPlanV2::ProposeUndo { target } => {
-                let committed: Vec<JournalEntryView> = self
-                    .list_journal(100)?
-                    .into_iter()
-                    .filter(|e| e.status == "COMMITTED")
-                    .collect();
-                let target_low = target.trim().to_ascii_lowercase();
-                let chosen = if target_low == "last" || target_low.is_empty() {
-                    committed.first()
+                if slots.all_file_count == 0 && !has_undo_keyword(command) {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingFile,
+                    };
+                    note = Some("No files indexed in this workspace yet.".to_string());
                 } else {
-                    committed.iter().find(|e| {
-                        e.tx_id.to_ascii_lowercase() == target_low
-                            || e.old_rel_path.to_ascii_lowercase().contains(&target_low)
-                            || e.new_rel_path.to_ascii_lowercase().contains(&target_low)
-                    })
-                };
-                if let Some(row) = chosen {
-                    undo_tx_id = Some(row.tx_id.clone());
-                    note = Some(format!(
-                        "Ready to undo tx {} ({} -> {})",
-                        row.tx_id, row.new_rel_path, row.old_rel_path
-                    ));
-                } else {
-                    note = Some("No committed transactions available to undo.".to_string());
+                    let committed: Vec<JournalEntryView> = self
+                        .list_journal(100)?
+                        .into_iter()
+                        .filter(|e| e.status == "COMMITTED")
+                        .collect();
+                    let target_low = target.trim().to_ascii_lowercase();
+                    let chosen = if target_low == "last" || target_low.is_empty() {
+                        committed.first()
+                    } else {
+                        committed.iter().find(|e| {
+                            e.tx_id.to_ascii_lowercase() == target_low
+                                || e.old_rel_path.to_ascii_lowercase().contains(&target_low)
+                                || e.new_rel_path.to_ascii_lowercase().contains(&target_low)
+                        })
+                    };
+                    if let Some(row) = chosen {
+                        undo_tx_id = Some(row.tx_id.clone());
+                        note = Some(format!(
+                            "Ready to undo tx {} ({} -> {})",
+                            row.tx_id, row.new_rel_path, row.old_rel_path
+                        ));
+                    } else {
+                        note = Some("No committed transactions available to undo.".to_string());
+                    }
                 }
             }
             ActionPlanV2::AskUser { .. } | ActionPlanV2::CannotAnswer { .. } => {}

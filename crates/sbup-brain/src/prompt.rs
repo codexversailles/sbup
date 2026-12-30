@@ -88,7 +88,7 @@ pub fn sanitize_prompt_field(text: &str, max_len: usize) -> String {
         .chars()
         .map(|c| {
             let code = c as u32;
-            if code <= 0x1F || code == 0x7F {
+            if code <= 0x1F || code == 0x7F || matches!(c, '(' | ')') {
                 ' '
             } else {
                 c
@@ -119,7 +119,7 @@ pub fn sanitize_slot_display(text: &str, max_len: usize, keep_basename: bool) ->
         .chars()
         .map(|c| {
             let code = c as u32;
-            if code <= 0x1F || code == 0x7F || matches!(c, '"' | '|' | '=' | ':') {
+            if code <= 0x1F || code == 0x7F || matches!(c, '"' | '|' | '=' | ':' | '(' | ')') {
                 ' '
             } else {
                 c

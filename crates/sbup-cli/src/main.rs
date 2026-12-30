@@ -636,29 +636,52 @@ fn run_cli() -> Result<(), String> {
         }
         "ask" => {
             let eng = open_engine_from_args(rest)?;
-            let command = flag_value(rest, "--cmd")
-                .or_else(|| {
-                    let mut i = 0usize;
-                    let mut positional = Vec::new();
-                    while i < rest.len() {
-                        let a = &rest[i];
-                        if matches!(
-                            a.as_str(),
-                            "--root" | "--db-path" | "--svd-dir" | "--router-dir" | "--brain-dir" | "--max-ram-mb"
-                        ) {
-                            i += 2;
-                            continue;
-                        }
-                        if a.starts_with("--") {
-                            i += 1;
-                            continue;
-                        }
-                        positional.push(a.clone());
-                        i += 1;
-                    }
-                    (!positional.is_empty()).then(|| positional.join(" "))
-                })
-                .ok_or_else(|| "missing command text (pass \"<command>\" or --cmd \"<command>\")".to_string())?;
+            let mut explicit_cmd: Option<String> = None;
+            let mut positional = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = &rest[i];
+                if matches!(a.as_str(), "--command" | "--cmd") {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| format!("missing value for {a}"))?;
+                    explicit_cmd = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a.as_str(),
+                    "--root"
+                        | "--db-path"
+                        | "--svd-dir"
+                        | "--router-dir"
+                        | "--brain-dir"
+                        | "--max-ram-mb"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a.as_str(),
+                    "--app-data-db" | "--turbo" | "--turbo-ntfs" | "--no-ocr"
+                ) {
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with("--") {
+                    return Err(format!("unknown flag {a:?} for `ask` (supported: --root, --command/--cmd, --brain-dir, --app-data-db, --db-path, --max-ram-mb, --turbo, --no-ocr)"));
+                }
+                positional.push(a.clone());
+                i += 1;
+            }
+            let command = explicit_cmd
+                .or_else(|| (!positional.is_empty()).then(|| positional.join(" ")))
+                .filter(|c| !c.trim().is_empty())
+                .ok_or_else(|| {
+                    "missing command text (pass \"<command>\" or --command \"<command>\")"
+                        .to_string()
+                })?;
             let rep = eng
                 .execute_command_preview(&command)
                 .map_err(|e| e.to_string())?;
