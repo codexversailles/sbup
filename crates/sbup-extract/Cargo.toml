@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 flate2.workspace = true
+nom-exif.workspace = true
 regex.workspace = true
 sbup-api = { path = "../sbup-api" }
+sbup-contracts = { path = "../sbup-contracts" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1,3 +1,4 @@
+pub mod bundles;
 pub mod exclusions;
 pub mod mft_client;
 pub mod mft_protocol;
@@ -5,7 +6,7 @@ pub mod scanner;
 pub mod watcher;
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -17,6 +18,7 @@ use sbup_contracts::ALLOWED_DOCUMENT_EXTENSIONS;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use bundles::{detect_protected_bundles, find_enclosing_bundle};
 pub use exclusions::{
     ExclusionPolicy, ExclusionReason, classify_excluded_dir_segment, is_rel_path_excluded,
 };
@@ -463,6 +465,52 @@ pub fn compute_file_hashes(path: &Path) -> Result<FileHashes, NtfsGuardError> {
         sha256: encode_hex_lower(&sha.finalize()),
         blake3: b3.finalize().to_hex().to_string(),
         size_bytes: total,
+    })
+}
+
+pub const FAST_FINGERPRINT_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+const FAST_FINGERPRINT_WINDOW_BYTES: usize = 64 * 1024;
+
+pub fn compute_journal_fingerprint(path: &Path) -> Result<FileHashes, NtfsGuardError> {
+    let meta = fs::metadata(path)?;
+    let len = meta.len();
+    if len <= FAST_FINGERPRINT_THRESHOLD_BYTES {
+        return compute_file_hashes(path);
+    }
+
+    let mut file = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut b3 = blake3::Hasher::new();
+    let header = b"SBUP_SEEK_FP_V1\0";
+    sha.update(header);
+    b3.update(header);
+    let len_bytes = len.to_le_bytes();
+    sha.update(len_bytes);
+    b3.update(&len_bytes);
+
+    let win = FAST_FINGERPRINT_WINDOW_BYTES as u64;
+    let offsets = [0u64, (len / 2).saturating_sub(win / 2), len.saturating_sub(win)];
+    let mut buf = vec![0u8; FAST_FINGERPRINT_WINDOW_BYTES];
+    for off in offsets {
+        file.seek(SeekFrom::Start(off))?;
+        let to_read = (len.saturating_sub(off)).min(win) as usize;
+        let mut read_so_far = 0usize;
+        while read_so_far < to_read {
+            let n = file.read(&mut buf[read_so_far..to_read])?;
+            if n == 0 {
+                break;
+            }
+            read_so_far += n;
+        }
+        sha.update(&buf[..read_so_far]);
+        b3.update(&buf[..read_so_far]);
+    }
+    drop(file);
+
+    Ok(FileHashes {
+        sha256: encode_hex_lower(&sha.finalize()),
+        blake3: b3.finalize().to_hex().to_string(),
+        size_bytes: len,
     })
 }
 

@@ -5,9 +5,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use sbup_api::{SearchQuery, UiPrefs};
-use sbup_engine::{SbupEngine, SortPlanOptions, default_app_data_db_path};
+use sbup_contracts::RouteSource;
+use sbup_engine::{
+    ExtendedSortOptions, SbupEngine, SortMode, SortPlanOptions, default_app_data_db_path,
+};
 use sbup_index::IndexLocation;
-use sbup_router::PersonalTrainConfig;
+use sbup_router::{MediaSortOptions, PersonalTrainConfig};
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
@@ -442,18 +445,49 @@ fn run_cli() -> Result<(), String> {
             let subpath = flag_value(rest, "--subpath").unwrap_or_else(|| ".".to_string());
             let show_all = has_flag(rest, "--all");
             let keep_names = has_flag(rest, "--keep-names");
+            let mode_str = flag_value(rest, "--mode").unwrap_or_else(|| "all".to_string());
+            let mode = match mode_str.to_ascii_lowercase().as_str() {
+                "docs" | "doc" => SortMode::DocsOnly,
+                "photos" | "photo" | "media" => SortMode::Photos,
+                "nondocs" | "nondoc" => SortMode::NonDocs,
+                "all" => SortMode::All,
+                other => {
+                    return Err(format!(
+                        "invalid --mode {other:?}; expected docs, photos, nondocs, or all"
+                    ));
+                }
+            };
+            let gap_hours = flag_value(rest, "--event-gap-hours")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(4);
             let opts = SortPlanOptions {
                 create_manifest: has_flag(rest, "--plan"),
                 keep_original_names: keep_names,
                 stage_review_queue: has_flag(rest, "--stage-review-queue"),
                 csv_out: flag_value(rest, "--csv").map(PathBuf::from),
             };
+            let ext_opts = ExtendedSortOptions {
+                mode,
+                top_level_only: has_flag(rest, "--top-level-only"),
+                protect_bundles: !has_flag(rest, "--include-bundles"),
+                include_code_and_data: has_flag(rest, "--include-code"),
+                media: MediaSortOptions {
+                    group_events: has_flag(rest, "--group-events"),
+                    event_gap_hours: gap_hours.max(1),
+                    split_raw: has_flag(rest, "--split-raw"),
+                    by_camera: has_flag(rest, "--by-camera"),
+                    preserve_named_albums: !has_flag(rest, "--no-album-names"),
+                    max_year: 2026,
+                },
+            };
             let out = eng
-                .propose_sort_plan(&subpath, opts)
+                .propose_extended_sort_plan(&subpath, opts, ext_opts)
                 .map_err(|e| e.to_string())?;
 
-            let mut to_move: std::collections::BTreeMap<String, Vec<(String, String, f32, bool)>> =
-                std::collections::BTreeMap::new();
+            let mut to_move: std::collections::BTreeMap<
+                String,
+                Vec<(String, String, f32, &'static str)>,
+            > = std::collections::BTreeMap::new();
             let mut needs_review: Vec<(String, f32, String)> = Vec::new();
             let mut in_place_count = 0usize;
 
@@ -487,8 +521,12 @@ fn run_cli() -> Result<(), String> {
                     };
                     needs_review.push((file_name.to_string(), r.plan.confidence * 100.0, why));
                 } else {
-                    let is_personal =
-                        r.plan.route_source == sbup_contracts::RouteSource::PersonalTrainer;
+                    let tag = match r.plan.route_source {
+                        RouteSource::PersonalTrainer => "learned",
+                        RouteSource::MediaExif => "exif/date",
+                        RouteSource::MetadataRule => "file-type",
+                        RouteSource::ModernBase | RouteSource::ReviewFallback => "built-in",
+                    };
                     to_move
                         .entry(r.plan.target_folder.clone())
                         .or_default()
@@ -496,50 +534,72 @@ fn run_cli() -> Result<(), String> {
                             file_name.to_string(),
                             r.plan.suggested_filename.clone(),
                             r.plan.confidence * 100.0,
-                            is_personal,
+                            tag,
                         ));
                 }
             }
 
             let move_total: usize = to_move.values().map(Vec::len).sum();
-            println!("\n=== Sbup Sort Preview (read-only, 0 files moved) ===");
             println!(
-                "  Documents checked : {}",
-                out.rows.len()
+                "\n=== Sbup Sort Preview [mode={}] (read-only, 0 files moved) ===",
+                mode_str.to_ascii_lowercase()
             );
+            println!("  Files checked     : {}", out.rows.len());
             println!("  Ready to move     : {}", move_total);
             println!("  Already in place  : {} (hidden; pass --all to list)", in_place_count);
             println!("  Left untouched    : {} (needs review)", needs_review.len());
+            if out.protected_bundle_count > 0 {
+                println!(
+                    "  Protected bundles : {} app/project folder(s) ({} internal files kept intact)",
+                    out.protected_bundle_count, out.protected_bundle_files
+                );
+            }
             if out.skipped_non_doc_count > 0 {
                 println!(
-                    "  Ignored non-docs  : {} (desktop.ini, shortcuts, archives)",
+                    "  Skipped system    : {} (desktop.ini, shortcuts, or out-of-mode files)",
                     out.skipped_non_doc_count
                 );
             }
 
+            let item_cap = if show_all { usize::MAX } else { 15 };
             if !to_move.is_empty() {
                 println!("\nProposed Moves (grouped by destination folder):");
                 for (folder, items) in &to_move {
                     println!("\n  -> {}/  ({} file(s))", folder, items.len());
-                    for (src_name, dst_name, pct, is_personal) in items {
-                        let tag = if *is_personal { "learned" } else { "built-in" };
+                    for (src_name, dst_name, pct, tag) in items.iter().take(item_cap) {
                         if src_name.eq_ignore_ascii_case(dst_name) {
                             println!("     - {}  ({:.0}%, {})", src_name, pct, tag);
                         } else {
-                            println!("     - {}  ->  {}  ({:.0}%, {})", src_name, dst_name, pct, tag);
+                            println!(
+                                "     - {}  ->  {}  ({:.0}%, {})",
+                                src_name, dst_name, pct, tag
+                            );
                         }
+                    }
+                    if items.len() > item_cap {
+                        println!(
+                            "     ... and {} more file(s) (pass --all to list every file)",
+                            items.len() - item_cap
+                        );
                     }
                 }
             }
 
             if !needs_review.is_empty() {
                 println!("\nNeeds Review (stayed where they are):");
-                for (name, pct, why) in &needs_review {
+                let rev_cap = if show_all { usize::MAX } else { 25 };
+                for (name, pct, why) in needs_review.iter().take(rev_cap) {
                     if *pct > 0.1 {
                         println!("  - {}  ({:.0}%, {})", name, pct, why);
                     } else {
                         println!("  - {}  ({})", name, why);
                     }
+                }
+                if needs_review.len() > rev_cap {
+                    println!(
+                        "  ... and {} more file(s) left untouched (pass --all to list every file)",
+                        needs_review.len() - rev_cap
+                    );
                 }
             }
 

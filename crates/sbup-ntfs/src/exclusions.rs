@@ -96,6 +96,15 @@ const MEDIA_GAME_TOKENS: &[&str] = &[
     "soundtracks",
     "movies",
     "wallpapers",
+    "1080p",
+    "2160p",
+    "720p",
+    "bluray",
+    "webrip",
+    "x264",
+    "x265",
+    "repack",
+    "ffmpeg",
 ];
 
 const DOCUMENT_KEEP_TOKENS: &[&str] = &[
@@ -199,7 +208,9 @@ pub fn classify_excluded_dir_segment(
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
             .collect();
-        let has_media_game = tokens.iter().any(|t| MEDIA_GAME_TOKENS.contains(t));
+        let has_media_game = tokens.iter().any(|t| MEDIA_GAME_TOKENS.contains(t))
+            || lower.contains("games")
+            || lower.contains("repack");
         let has_doc_keep = tokens.iter().any(|t| DOCUMENT_KEEP_TOKENS.contains(t));
         if has_media_game && !has_doc_keep {
             return Some(ExclusionReason::MediaOrGameDir);

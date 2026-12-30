@@ -11,6 +11,7 @@ rusqlite = { workspace = true }
 safetensors = { workspace = true }
 sbup-api = { path = "../sbup-api" }
 sbup-contracts = { path = "../sbup-contracts" }
+sbup-extract = { path = "../sbup-extract" }
 sbup-ntfs = { path = "../sbup-ntfs" }
 serde = { workspace = true }
 serde_json = { workspace = true }

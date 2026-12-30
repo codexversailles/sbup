@@ -1,3 +1,4 @@
+pub mod media_meta;
 pub mod ocr_winrt;
 pub mod office;
 pub mod pdf;
@@ -12,6 +13,11 @@ use regex::{Captures, Regex};
 use sbup_api::{ApiError, DocumentExtractor};
 use thiserror::Error;
 
+pub use media_meta::{
+    MediaHeaderMeta, MediaHeaderReader, human_album_label_for_parent, is_event_video_ext,
+    is_media_lane_candidate_ext, is_photo_or_raw_ext, is_raw_photo_ext, is_sidecar_ext,
+    parse_filename_timestamp,
+};
 pub use ocr_winrt::{WinRtOcrProvider, is_ocr_image_extension, merge_ocr_pages};
 pub use office::{
     extract_docx_bytes, extract_docx_embedded_images, extract_pptx_bytes,
@@ -21,6 +27,9 @@ pub use pdf::{extract_pdf_bytes, needs_ocr_fallback};
 pub use summarize::summarize_text;
 
 const DEFAULT_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_MAX_TEXT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_MAX_CODE_OR_DATA_BYTES: u64 = 256 * 1024;
+const MAX_INDEXED_TEXT_CHARS: usize = 150_000;
 const DEFAULT_MAX_CHUNK_CHARS: usize = 900;
 const DEFAULT_OVERLAP_CHARS: usize = 150;
 const DEFAULT_MIN_CHUNK_CHARS: usize = 40;
@@ -312,7 +321,12 @@ pub fn build_extracted_document_from_text(
     pages_opt: Option<&[String]>,
     raw_bytes: u64,
 ) -> ExtractedDocument {
-    let cleaned_text = sanitize_document_text(&raw_text, pages_opt);
+    let cleaned_full = sanitize_document_text(&raw_text, pages_opt);
+    let cleaned_text = if cleaned_full.chars().count() > MAX_INDEXED_TEXT_CHARS {
+        cleaned_full.chars().take(MAX_INDEXED_TEXT_CHARS).collect()
+    } else {
+        cleaned_full
+    };
     let clean_bytes = cleaned_text.len() as u64;
     let hash_input = if cleaned_text.is_empty() {
         rel_path.as_bytes()
@@ -349,7 +363,19 @@ pub fn extract_document(
     let meta = fs::metadata(abs_path)?;
     let raw_bytes = meta.len();
 
-    let (raw_text, pages_opt) = if raw_bytes <= DEFAULT_MAX_FILE_BYTES {
+    let is_code_or_data = matches!(
+        ext.as_str(),
+        "json" | "log" | "xml" | "html" | "htm" | "py" | "rs" | "toml" | "yaml" | "yml"
+    );
+    let max_bytes = if is_code_or_data {
+        DEFAULT_MAX_CODE_OR_DATA_BYTES
+    } else if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+        DEFAULT_MAX_TEXT_FILE_BYTES
+    } else {
+        DEFAULT_MAX_FILE_BYTES
+    };
+
+    let (raw_text, pages_opt) = if raw_bytes <= max_bytes {
         let bytes = fs::read(abs_path)?;
         if PDF_EXTENSIONS.contains(&ext.as_str()) {
             let (joined, pages) = extract_pdf_bytes(&bytes);

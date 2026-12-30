@@ -168,22 +168,66 @@ pub fn char_shingles(normalized: &str, k: usize) -> HashSet<String> {
     out
 }
 
+#[inline]
+fn fast_shingle_hash32(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn mod_mersenne61(x: u128) -> u64 {
+    let p = MERSENNE_PRIME as u128;
+    let s = (x >> 61) + (x & p);
+    let r = (s >> 61) + (s & p);
+    if r >= p { (r - p) as u64 } else { r as u64 }
+}
+
 pub fn compute_minhash_u32(normalized: &str) -> [u32; NUM_PERM] {
-    let shingles = char_shingles(normalized, CHAR_K);
     let mut sig = [u32::MAX; NUM_PERM];
-    if shingles.is_empty() {
+    if normalized.is_empty() {
         return sig;
     }
+    let chars: Vec<char> = normalized.chars().take(24_000).collect();
     let perms = permutations();
-    for sh in shingles {
-        let digest = blake3::hash(sh.as_bytes());
-        let b = digest.as_bytes();
-        let hv = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u128;
+    let mut seen: HashSet<u64> = HashSet::with_capacity(chars.len().min(8192));
+    let mut buf = [0u8; 32];
+
+    let mut feed = |slice: &[char]| {
+        let mut len = 0usize;
+        for &ch in slice {
+            let mut tmp = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+            if len + encoded.len() <= buf.len() {
+                buf[len..len + encoded.len()].copy_from_slice(encoded);
+                len += encoded.len();
+            }
+        }
+        let h64 = fast_shingle_hash32(&buf[..len]);
+        if !seen.insert(h64) {
+            return;
+        }
+        let hv = (h64 as u32) as u128;
         for (idx, &(a, c)) in perms.iter().enumerate() {
-            let ph = (((a as u128) * hv + (c as u128)) % (MERSENNE_PRIME as u128)) as u32;
+            let ph = mod_mersenne61((a as u128) * hv + (c as u128)) as u32;
             if ph < sig[idx] {
                 sig[idx] = ph;
             }
+        }
+    };
+
+    if chars.len() <= CHAR_K {
+        feed(&chars);
+    } else {
+        for w in chars.windows(CHAR_K) {
+            feed(w);
         }
     }
     sig

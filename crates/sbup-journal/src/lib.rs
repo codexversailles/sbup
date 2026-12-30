@@ -10,8 +10,9 @@ use sbup_contracts::{
     PlannedOperationV2, SchemaError,
 };
 use sbup_ntfs::{
-    NtfsGuardError, ResolveOptions, canonicalize_root, compute_bytes_sha256, compute_file_hashes,
-    constant_time_hex_eq, is_reparse_or_symlink, prune_empty_ancestors, safe_resolve_under_root,
+    NtfsGuardError, ResolveOptions, canonicalize_root, compute_bytes_sha256,
+    compute_journal_fingerprint, constant_time_hex_eq, is_reparse_or_symlink,
+    prune_empty_ancestors, safe_resolve_under_root,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -428,7 +429,7 @@ impl UndoJournalManager {
                 "source is missing or unsafe: {norm_old}"
             )));
         }
-        let hashes = compute_file_hashes(&src_abs)?;
+        let hashes = compute_journal_fingerprint(&src_abs)?;
         let mtime_ns = file_mtime_ns(&src_abs)?;
         Ok(PlannedOperationV2 {
             op,
@@ -636,7 +637,7 @@ impl UndoJournalManager {
                     "source unsafe before apply: {norm_old}"
                 )));
             }
-            let live = compute_file_hashes(&src_abs)?;
+            let live = compute_journal_fingerprint(&src_abs)?;
             if live.size_bytes != op.size_bytes
                 || !constant_time_hex_eq(&live.sha256, &op.sha256_before)
             {
@@ -674,8 +675,10 @@ impl UndoJournalManager {
                     fs::create_dir_all(parent)?;
                 }
                 fs::rename(&item.src_abs, &item.dst_abs)?;
-                let post = compute_file_hashes(&item.dst_abs)?;
-                if !constant_time_hex_eq(&post.sha256, &item.op.sha256_before) {
+                let post = compute_journal_fingerprint(&item.dst_abs)?;
+                if post.size_bytes != item.op.size_bytes
+                    || !constant_time_hex_eq(&post.sha256, &item.op.sha256_before)
+                {
                     return Err(JournalError::ToctouConflict(format!(
                         "post-move checksum mismatch for {}",
                         item.op.new_rel_path
@@ -776,10 +779,10 @@ impl UndoJournalManager {
         let t0 = Instant::now();
         let conn = self.open_connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, op, old_rel_path, new_rel_path, tag_value, sha256_after, status
+            "SELECT id, op, old_rel_path, new_rel_path, tag_value, sha256_after, size_bytes, status
              FROM undo_journal WHERE tx_id = ?1 ORDER BY seq_no DESC",
         )?;
-        let rows: Vec<(i64, String, String, String, Option<String>, String, String)> = stmt
+        let rows: Vec<(i64, String, String, String, Option<String>, String, i64, String)> = stmt
             .query_map(params![tx_id], |r| {
                 Ok((
                     r.get(0)?,
@@ -789,6 +792,7 @@ impl UndoJournalManager {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -802,7 +806,7 @@ impl UndoJournalManager {
         }
         let committed: Vec<_> = rows
             .into_iter()
-            .filter(|r| r.6 == "COMMITTED")
+            .filter(|r| r.7 == "COMMITTED")
             .collect();
         if committed.is_empty() {
             return Err(JournalError::NotPending(format!(
@@ -821,7 +825,7 @@ impl UndoJournalManager {
         }
 
         let mut plan = Vec::with_capacity(committed.len());
-        for (row_id, op_s, old_rel, new_rel, tag_value, sha_after, _) in committed {
+        for (row_id, op_s, old_rel, new_rel, tag_value, sha_after, expected_size, _) in committed {
             let op = op_from_db(&op_s)?;
             let allow_q = op == OperationKind::Quarantine;
             let (_, cur_abs) = safe_resolve_under_root(
@@ -855,8 +859,10 @@ impl UndoJournalManager {
                         "cannot undo: original location occupied at {old_rel}"
                     )));
                 }
-                let live = compute_file_hashes(&cur_abs)?;
-                if !constant_time_hex_eq(&live.sha256, &sha_after) {
+                let live = compute_journal_fingerprint(&cur_abs)?;
+                if live.size_bytes != (expected_size as u64)
+                    || !constant_time_hex_eq(&live.sha256, &sha_after)
+                {
                     return Err(JournalError::ToctouConflict(format!(
                         "cannot undo: file edited after move at {new_rel}"
                     )));
@@ -995,6 +1001,7 @@ impl UndoJournalManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sbup_ntfs::compute_file_hashes;
 
     #[test]
     fn manifest_hash_toctou_replay_collision_and_undo_parity() {

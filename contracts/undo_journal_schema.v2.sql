@@ -113,6 +113,21 @@ CREATE TABLE IF NOT EXISTS ocr_cache (
     PRIMARY KEY (blake3_hash, page_index)
 );
 
+CREATE TABLE IF NOT EXISTS media_metadata (
+    rel_path TEXT PRIMARY KEY,
+    size_bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    capture_epoch_sec INTEGER,
+    iso_date TEXT,
+    date_source TEXT NOT NULL,
+    camera_make TEXT NOT NULL DEFAULT '',
+    camera_model TEXT NOT NULL DEFAULT '',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    media_kind TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS file_tags (
     rel_path TEXT NOT NULL,
     tag TEXT NOT NULL,

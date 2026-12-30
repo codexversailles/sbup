@@ -29,6 +29,16 @@
         "specs_manuals",
         "slides_media",
         "resumes_profiles",
+        "photos_events",
+        "screenshots",
+        "saved_images",
+        "videos",
+        "audio",
+        "archives",
+        "installers",
+        "design_and_3d",
+        "fonts",
+        "code_and_data",
         "personal_folder",
         "other"
       ]
@@ -85,7 +95,7 @@
     "needs_review": { "type": "boolean" },
     "route_source": {
       "type": "string",
-      "enum": ["personal_trainer", "modern_base", "review_fallback"]
+      "enum": ["personal_trainer", "modern_base", "media_exif", "metadata_rule", "review_fallback"]
     }
   }
 }

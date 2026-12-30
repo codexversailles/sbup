@@ -495,6 +495,16 @@ fn base_category_slug(cat: BaseCategory) -> &'static str {
         BaseCategory::SpecsManuals => "specs_manuals",
         BaseCategory::SlidesMedia => "slides_media",
         BaseCategory::ResumesProfiles => "resumes_profiles",
+        BaseCategory::PhotosEvents => "photos",
+        BaseCategory::Screenshots => "screenshot",
+        BaseCategory::SavedImages => "saved_image",
+        BaseCategory::Videos => "video",
+        BaseCategory::Audio => "audio",
+        BaseCategory::Archives => "archive",
+        BaseCategory::Installers => "installer",
+        BaseCategory::DesignAnd3d => "design_3d",
+        BaseCategory::Fonts => "font",
+        BaseCategory::CodeAndData => "code_data",
         BaseCategory::PersonalFolder => "personal",
         BaseCategory::Other => "other",
     }
@@ -539,7 +549,21 @@ fn preserve_safe_original_filename(old_path: &str, ext: &str) -> Result<String, 
             c.is_alphanumeric()
                 || matches!(
                     c,
-                    ' ' | '_' | '.' | '-' | '(' | ')' | ',' | '\'' | '&' | '+' | '[' | ']' | '@' | '#'
+                    ' ' | '_'
+                        | '.'
+                        | '-'
+                        | '\u{2013}'
+                        | '\u{2014}'
+                        | '('
+                        | ')'
+                        | ','
+                        | '\''
+                        | '&'
+                        | '+'
+                        | '['
+                        | ']'
+                        | '@'
+                        | '#'
                 )
         });
     if fits_schema && validate_relative_path(&candidate, ResolveOptions::default()).is_ok() {

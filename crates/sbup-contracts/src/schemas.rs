@@ -28,6 +28,16 @@ pub enum BaseCategory {
     SpecsManuals,
     SlidesMedia,
     ResumesProfiles,
+    PhotosEvents,
+    Screenshots,
+    SavedImages,
+    Videos,
+    Audio,
+    Archives,
+    Installers,
+    DesignAnd3d,
+    Fonts,
+    CodeAndData,
     PersonalFolder,
     Other,
 }
@@ -57,6 +67,16 @@ impl BaseCategory {
             Self::SpecsManuals => "Specs_and_Manuals",
             Self::SlidesMedia => "Slides_and_Media",
             Self::ResumesProfiles => "Resumes",
+            Self::PhotosEvents => "Photos",
+            Self::Screenshots => "Screenshots",
+            Self::SavedImages => "Saved_Images",
+            Self::Videos => "Videos",
+            Self::Audio => "Audio",
+            Self::Archives => "Archives",
+            Self::Installers => "Installers",
+            Self::DesignAnd3d => "Design_and_3D",
+            Self::Fonts => "Fonts",
+            Self::CodeAndData => "Code_and_Data",
             Self::PersonalFolder => "Personal",
             Self::Other => "review_queue",
         }
@@ -68,6 +88,8 @@ impl BaseCategory {
 pub enum RouteSource {
     PersonalTrainer,
     ModernBase,
+    MediaExif,
+    MetadataRule,
     ReviewFallback,
 }
 
@@ -89,6 +111,53 @@ pub const ALLOWED_DOCUMENT_EXTENSIONS: &[&str] = &[
     "pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "eml", "png", "jpg", "jpeg", "webp", "tif",
     "tiff", "bmp",
 ];
+
+pub const ALLOWED_PHOTO_RAW_EXTENSIONS: &[&str] = &[
+    "heic", "heif", "avif", "cr2", "cr3", "nef", "nrw", "arw", "srf", "dng", "raf", "orf", "rw2",
+    "pef", "iiq",
+];
+
+pub const ALLOWED_SIDECAR_EXTENSIONS: &[&str] = &["xmp", "aae"];
+
+pub const ALLOWED_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "3gp", "m4v", "mts", "m2ts", "mkv", "avi", "wmv", "flv", "webm", "mpg", "mpeg",
+];
+
+pub const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "flac", "m4a", "ogg", "opus", "aac", "wma", "aiff",
+];
+
+pub const ALLOWED_ARCHIVE_EXTENSIONS: &[&str] = &[
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "zst",
+];
+
+pub const ALLOWED_INSTALLER_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "msix", "appx", "iso", "img", "dmg",
+];
+
+pub const ALLOWED_DESIGN_3D_EXTENSIONS: &[&str] = &[
+    "psd", "psb", "ai", "eps", "fig", "xd", "sketch", "svg", "blend", "obj", "fbx", "stl", "gltf",
+    "glb", "dwg", "dxf",
+];
+
+pub const ALLOWED_FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "woff", "woff2"];
+
+pub const ALLOWED_CODE_DATA_EXTENSIONS: &[&str] = &[
+    "sql", "json", "xml", "yaml", "yml", "toml", "py", "rs", "js", "ts", "html", "htm", "css",
+];
+
+pub fn is_non_exec_sortable_extension(ext: &str) -> bool {
+    ALLOWED_DOCUMENT_EXTENSIONS.contains(&ext)
+        || ALLOWED_PHOTO_RAW_EXTENSIONS.contains(&ext)
+        || ALLOWED_SIDECAR_EXTENSIONS.contains(&ext)
+        || ALLOWED_VIDEO_EXTENSIONS.contains(&ext)
+        || ALLOWED_AUDIO_EXTENSIONS.contains(&ext)
+        || ALLOWED_ARCHIVE_EXTENSIONS.contains(&ext)
+        || ALLOWED_DESIGN_3D_EXTENSIONS.contains(&ext)
+        || ALLOWED_FONT_EXTENSIONS.contains(&ext)
+        || ALLOWED_CODE_DATA_EXTENSIONS.contains(&ext)
+        || matches!(ext, "iso" | "img" | "dmg")
+}
 
 pub fn is_valid_file_slot(slot: &str) -> bool {
     matches!(
@@ -152,7 +221,12 @@ impl RoutePlanV2 {
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if !ALLOWED_DOCUMENT_EXTENSIONS.contains(&ext.as_str()) {
+        let allowed = if self.base_category == BaseCategory::Installers {
+            ALLOWED_INSTALLER_EXTENSIONS.contains(&ext.as_str())
+        } else {
+            is_non_exec_sortable_extension(&ext)
+        };
+        if !allowed {
             return Err(SchemaError::DisallowedExtension(ext));
         }
         Ok(())

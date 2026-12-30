@@ -1,17 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sbup_api::{EngineCommand, EngineEvent, SearchHitView, SearchQuery, UiPrefs};
 use sbup_contracts::{
-    AbstainReason, ActionPlanV2, CannotAnswerReason, DryRunManifestV2, ManifestKind, OperationKind,
-    PlannedOperationV2,
+    AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason, DryRunManifestV2, ManifestKind,
+    OperationKind, PlannedOperationV2, RoutePlanV2, RouteSource,
 };
-use sbup_extract::{ExtractError, extract_document};
+use sbup_extract::{
+    ExtractError, extract_document, is_media_lane_candidate_ext, is_ocr_image_extension,
+    is_photo_or_raw_ext, normalize_ext,
+};
 use sbup_index::{
     CandidateSlots, DedupReport, DriveMapSummary, IndexError, IndexLocation, IndexStore,
-    OcrInspectResult, RefreshOptions, ScanMetrics, SearchResponse, SummaryResult,
+    IndexedDocumentText, InventoryEntry, OcrInspectResult, RefreshOptions, ScanMetrics,
+    SearchResponse, SummaryResult,
 };
 use sbup_journal::{
     ExecutionReceipt, JournalEntryView, JournalError, ManifestSummaryView, UndoJournalManager,
@@ -19,15 +23,16 @@ use sbup_journal::{
 };
 use sbup_ntfs::{
     INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions, canonicalize_root,
-    safe_resolve_under_root, sanitize_filename_slug, validate_open_file_target,
-    validate_relative_path,
+    detect_protected_bundles, find_enclosing_bundle, safe_resolve_under_root,
+    sanitize_filename_slug, validate_open_file_target, validate_relative_path,
 };
 use sbup_router::{
-    BaseModernRouter, HybridDocumentRouter, HybridRouterConfig, PersonalFolderRouter,
-    PersonalTrainConfig, PersonalTrainReport, PersonalTrainingSample, RouterError, SortPreviewRow,
-    current_utc_year, default_personal_model_dir, discover_default_router_v2_dir,
-    export_dry_run_csv, has_sufficient_text, insert_routing_feedback_row,
-    is_sortable_document_path, ocr_boxes_to_paragraphs, parent_folder_of_rel,
+    BaseModernRouter, HybridDocumentRouter, HybridRouterConfig, MediaSortOptions,
+    PersonalFolderRouter, PersonalTrainConfig, PersonalTrainReport, PersonalTrainingSample,
+    RouterError, SortPreviewRow, current_utc_year, default_personal_model_dir,
+    disambiguate_rows_lockstep, discover_default_router_v2_dir, export_dry_run_csv,
+    has_sufficient_text, insert_routing_feedback_row, is_sortable_document_path,
+    ocr_boxes_to_paragraphs, parent_folder_of_rel, route_media_batch, route_nondoc_metadata_only,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -55,12 +60,51 @@ pub enum EngineError {
     InvalidArgument(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortMode {
+    DocsOnly,
+    Photos,
+    NonDocs,
+    All,
+}
+
+impl Default for SortMode {
+    fn default() -> Self {
+        Self::DocsOnly
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SortPlanOptions {
     pub create_manifest: bool,
     pub keep_original_names: bool,
     pub stage_review_queue: bool,
     pub csv_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtendedSortOptions {
+    pub mode: SortMode,
+    pub top_level_only: bool,
+    pub protect_bundles: bool,
+    pub include_code_and_data: bool,
+    pub media: MediaSortOptions,
+}
+
+impl Default for ExtendedSortOptions {
+    fn default() -> Self {
+        Self {
+            mode: SortMode::DocsOnly,
+            top_level_only: false,
+            protect_bundles: true,
+            include_code_and_data: false,
+            media: MediaSortOptions {
+                max_year: current_utc_year(),
+                ..MediaSortOptions::default()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +116,8 @@ pub struct SortPlanOutcome {
     pub review_count: usize,
     pub unchanged_in_place_count: usize,
     pub skipped_non_doc_count: usize,
+    pub protected_bundle_count: usize,
+    pub protected_bundle_files: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -673,17 +719,96 @@ impl SbupEngine {
         subpath: &str,
         opts: SortPlanOptions,
     ) -> Result<SortPlanOutcome, EngineError> {
+        let ext = ExtendedSortOptions {
+            protect_bundles: false,
+            ..ExtendedSortOptions::default()
+        };
+        self.propose_extended_sort_plan(subpath, opts, ext)
+    }
+
+    pub fn propose_extended_sort_plan(
+        &self,
+        subpath: &str,
+        opts: SortPlanOptions,
+        ext_opts: ExtendedSortOptions,
+    ) -> Result<SortPlanOutcome, EngineError> {
         let store = self.index()?;
         let journal = self.journal()?;
         let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
 
-        let refresh_opts = self.default_refresh_options();
+        let mut refresh_opts = self.default_refresh_options();
+        if matches!(ext_opts.mode, SortMode::Photos | SortMode::NonDocs) {
+            refresh_opts.tier1_only = true;
+            refresh_opts.ocr_enabled = false;
+        }
         store.refresh_index_with_options(subpath, &refresh_opts)?;
-        let docs = store.list_indexed_documents(subpath)?;
-        let all_existing: HashSet<String> = store.list_inventory_paths(".")?.into_iter().collect();
 
-        let mut rows: Vec<SortPreviewRow> = Vec::with_capacity(docs.len());
+        let all_inventory_paths = store.list_inventory_paths(".")?;
+        let protected_bundles = if ext_opts.protect_bundles {
+            detect_protected_bundles(&all_inventory_paths)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let all_existing: HashSet<String> = all_inventory_paths.into_iter().collect();
+
+        let active_entries = store.list_active_inventory_entries(subpath)?;
+        let indexed_docs_map: HashMap<String, IndexedDocumentText> =
+            if matches!(ext_opts.mode, SortMode::DocsOnly | SortMode::All) {
+                store
+                    .list_indexed_documents(subpath)?
+                    .into_iter()
+                    .map(|d| (d.rel_path.clone(), d))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        let mut folder_img_counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for e in &active_entries {
+            if let Some((parent, _)) = e.rel_path.rsplit_once('/') {
+                let slot = folder_img_counts
+                    .entry(parent.to_ascii_lowercase())
+                    .or_insert((0, 0));
+                slot.0 += 1;
+                if is_photo_or_raw_ext(&e.ext) {
+                    slot.1 += 1;
+                }
+            }
+        }
+        let photo_album_dirs: HashSet<String> = folder_img_counts
+            .into_iter()
+            .filter_map(|(dir, (tot, imgs))| {
+                (imgs >= 12 && tot > 0 && (imgs as f32 / tot as f32) >= 0.80).then_some(dir)
+            })
+            .collect();
+
+        let norm_sub = if subpath == "." || subpath.is_empty() {
+            String::new()
+        } else {
+            subpath.trim_matches('/').replace('\\', "/")
+        };
+
+        let is_system_skip = |rel: &str| -> bool {
+            let base = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            base.is_empty()
+                || base == "desktop.ini"
+                || base == "thumbs.db"
+                || base == ".ds_store"
+                || base.starts_with("~$")
+                || base.ends_with(".lnk")
+        };
+
+        let max_year = current_utc_year();
+        let mut rows: Vec<SortPreviewRow> = Vec::with_capacity(active_entries.len());
+        let mut media_candidates: Vec<InventoryEntry> = Vec::new();
         let mut skipped_non_doc_count = 0usize;
+        let mut touched_bundles: HashSet<String> = HashSet::new();
+        let mut protected_bundle_files = 0usize;
+
         {
             let mut guard = router_lock
                 .lock()
@@ -694,25 +819,150 @@ impl SbupEngine {
                 cfg.keep_original_names = opts.keep_original_names;
                 guard.set_config(cfg);
             }
-            for d in &docs {
-                if !is_sortable_document_path(&d.rel_path) {
+
+            for entry in &active_entries {
+                if ext_opts.top_level_only {
+                    let rel_within = if norm_sub.is_empty() {
+                        entry.rel_path.as_str()
+                    } else {
+                        entry
+                            .rel_path
+                            .strip_prefix(&format!("{norm_sub}/"))
+                            .unwrap_or(entry.rel_path.as_str())
+                    };
+                    if rel_within.contains('/') {
+                        continue;
+                    }
+                }
+
+                if let Some(b_root) = find_enclosing_bundle(&entry.rel_path, &protected_bundles) {
+                    touched_bundles.insert(b_root);
+                    protected_bundle_files += 1;
+                    continue;
+                }
+
+                if is_system_skip(&entry.rel_path) {
                     skipped_non_doc_count += 1;
                     continue;
                 }
-                let row = if d.ocr_boxes.is_empty() {
-                    guard.route_document(&d.rel_path, &d.content_hash, &d.text, None, None)?
-                } else {
-                    let (paras, boxes) = ocr_boxes_to_paragraphs(&d.ocr_boxes);
-                    guard.route_document(
-                        &d.rel_path,
-                        &d.content_hash,
-                        &d.text,
-                        Some(&paras),
-                        Some(&boxes),
-                    )?
-                };
-                rows.push(row);
+
+                let clean_ext = normalize_ext(&entry.ext);
+                let doc_opt = indexed_docs_map.get(&entry.rel_path);
+                let eff_hash = doc_opt
+                    .map(|d| d.content_hash.as_str())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or(entry.content_hash.as_str());
+
+                if !eff_hash.is_empty() {
+                    if let Some(p_pred) =
+                        guard
+                            .personal()
+                            .predict(&entry.rel_path, eff_hash, "", None, None)
+                    {
+                        if p_pred.from_exact_feedback {
+                            if let Ok(fb_row) =
+                                guard.route_document(&entry.rel_path, eff_hash, "", None, None)
+                            {
+                                rows.push(fb_row);
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let in_album = entry
+                    .rel_path
+                    .rsplit_once('/')
+                    .map(|(p, _)| photo_album_dirs.contains(&p.to_ascii_lowercase()))
+                    .unwrap_or(false);
+                let doc_text = doc_opt.map(|d| d.text.as_str()).unwrap_or("");
+                let (has_ocr_text, _) = has_sufficient_text(doc_text, 40);
+
+                match ext_opts.mode {
+                    SortMode::DocsOnly => {
+                        if !is_sortable_document_path(&entry.rel_path) {
+                            skipped_non_doc_count += 1;
+                            continue;
+                        }
+                        let boxes_slice = doc_opt
+                            .map(|d| d.ocr_boxes.as_slice())
+                            .unwrap_or(&[]);
+                        let row = if boxes_slice.is_empty() {
+                            guard.route_document(&entry.rel_path, eff_hash, doc_text, None, None)?
+                        } else {
+                            let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
+                            guard.route_document(
+                                &entry.rel_path,
+                                eff_hash,
+                                doc_text,
+                                Some(&paras),
+                                Some(&boxes),
+                            )?
+                        };
+                        rows.push(row);
+                    }
+                    SortMode::Photos => {
+                        if is_media_lane_candidate_ext(&clean_ext) {
+                            media_candidates.push(entry.clone());
+                        } else {
+                            skipped_non_doc_count += 1;
+                        }
+                    }
+                    SortMode::NonDocs => {
+                        if let Some(nrow) = route_nondoc_metadata_only(
+                            &entry.rel_path,
+                            &clean_ext,
+                            max_year,
+                            ext_opts.include_code_and_data,
+                        )? {
+                            rows.push(nrow);
+                        } else {
+                            skipped_non_doc_count += 1;
+                        }
+                    }
+                    SortMode::All => {
+                        let is_raster_img = is_ocr_image_extension(&clean_ext);
+                        if is_sortable_document_path(&entry.rel_path)
+                            && (!is_raster_img || (has_ocr_text && !in_album))
+                        {
+                            let boxes_slice = doc_opt
+                                .map(|d| d.ocr_boxes.as_slice())
+                                .unwrap_or(&[]);
+                            let row = if boxes_slice.is_empty() {
+                                guard.route_document(
+                                    &entry.rel_path,
+                                    eff_hash,
+                                    doc_text,
+                                    None,
+                                    None,
+                                )?
+                            } else {
+                                let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
+                                guard.route_document(
+                                    &entry.rel_path,
+                                    eff_hash,
+                                    doc_text,
+                                    Some(&paras),
+                                    Some(&boxes),
+                                )?
+                            };
+                            rows.push(row);
+                        } else if is_media_lane_candidate_ext(&clean_ext) {
+                            media_candidates.push(entry.clone());
+                        } else if let Some(nrow) = route_nondoc_metadata_only(
+                            &entry.rel_path,
+                            &clean_ext,
+                            max_year,
+                            ext_opts.include_code_and_data,
+                        )? {
+                            rows.push(nrow);
+                        } else {
+                            skipped_non_doc_count += 1;
+                        }
+                    }
+                }
             }
+
             if prev_keep != opts.keep_original_names {
                 let mut cfg = guard.config().clone();
                 cfg.keep_original_names = prev_keep;
@@ -720,11 +970,27 @@ impl SbupEngine {
             }
         }
 
+        if !media_candidates.is_empty() {
+            let mut media_opts = ext_opts.media.clone();
+            media_opts.max_year = max_year;
+            let metas =
+                store.load_or_extract_media_headers(&media_candidates, &photo_album_dirs, max_year)?;
+            let mut media_rows = route_media_batch(&metas, &media_opts)?;
+            if ext_opts.mode == SortMode::Photos {
+                media_rows.retain(|r| r.plan.base_category != BaseCategory::Videos);
+            }
+            rows.extend(media_rows);
+        }
+
+        rows.sort_by(|a, b| a.old_path.cmp(&b.old_path));
+
         let mut occupied = all_existing;
         for r in &rows {
-            occupied.remove(&r.old_path);
+            if !r.old_path.eq_ignore_ascii_case(&r.proposed_path) {
+                occupied.remove(&r.old_path);
+            }
         }
-        HybridDocumentRouter::disambiguate_rows(&mut rows, &occupied);
+        disambiguate_rows_lockstep(&mut rows, &occupied);
 
         if let Some(ref csv_path) = opts.csv_out {
             export_dry_run_csv(&rows, csv_path)?;
@@ -741,7 +1007,7 @@ impl SbupEngine {
                 review_count += 1;
             } else {
                 auto_routed_count += 1;
-                if r.plan.route_source == sbup_contracts::RouteSource::PersonalTrainer {
+                if r.plan.route_source == RouteSource::PersonalTrainer {
                     personal_routed_count += 1;
                 }
             }
@@ -789,6 +1055,8 @@ impl SbupEngine {
             None
         };
 
+        let _ = std::hint::black_box(RoutePlanV2::validate);
+
         Ok(SortPlanOutcome {
             rows,
             manifest,
@@ -797,6 +1065,8 @@ impl SbupEngine {
             review_count,
             unchanged_in_place_count,
             skipped_non_doc_count,
+            protected_bundle_count: touched_bundles.len(),
+            protected_bundle_files,
         })
     }
 

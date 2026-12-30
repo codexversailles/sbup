@@ -15,8 +15,9 @@ use sbup_contracts::{
     EMBEDDED_SCHEMA_SQL, RrfConfig,
 };
 use sbup_extract::{
-    WinRtOcrProvider, build_extracted_document_from_text, chunk_document, extract_document,
-    is_extractable_extension, is_ocr_candidate_extension, merge_ocr_pages, needs_ocr_fallback,
+    MediaHeaderMeta, MediaHeaderReader, WinRtOcrProvider, build_extracted_document_from_text,
+    chunk_document, extract_document, is_extractable_extension, is_ocr_candidate_extension,
+    is_ocr_image_extension, is_photo_or_raw_ext, merge_ocr_pages, needs_ocr_fallback,
     normalize_ext, summarize_text,
 };
 use sbup_ntfs::{
@@ -198,6 +199,15 @@ pub struct IndexedDocumentText {
     pub content_hash: String,
     pub text: String,
     pub ocr_boxes: Vec<OcrWordBox>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryEntry {
+    pub rel_path: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub content_hash: String,
 }
 
 fn fts_token_re() -> &'static Regex {
@@ -658,6 +668,32 @@ impl IndexStore {
             ],
         )?;
 
+        let mut folder_totals: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut total_standalone_images = 0usize;
+        for entry in &tier1.entries {
+            if entry.is_excluded {
+                continue;
+            }
+            let is_img = is_ocr_image_extension(&entry.ext);
+            if is_img {
+                total_standalone_images += 1;
+            }
+            if let Some((parent, _)) = entry.rel_path.rsplit_once('/') {
+                let slot = folder_totals.entry(parent.to_ascii_lowercase()).or_insert((0, 0));
+                slot.0 += 1;
+                if is_img {
+                    slot.1 += 1;
+                }
+            }
+        }
+        let bulk_skip_standalone_images = total_standalone_images > 40;
+        let photo_album_dirs: HashSet<String> = folder_totals
+            .into_iter()
+            .filter_map(|(dir, (tot, imgs))| {
+                (imgs >= 12 && tot > 0 && (imgs as f32 / tot as f32) >= 0.80).then_some(dir)
+            })
+            .collect();
+
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(tier1.entries.len());
         let mut unchanged = 0usize;
         let mut changed = 0usize;
@@ -668,6 +704,16 @@ impl IndexStore {
         for entry in &tier1.entries {
             seen_paths.insert(entry.rel_path.clone());
             let want_excl = i64::from(entry.is_excluded);
+            let clean_ext_early = normalize_ext(&entry.ext);
+            let is_doc_or_ocr = ALLOWED_DOCUMENT_EXTENSIONS.contains(&clean_ext_early.as_str());
+            let is_photo_album_img = is_ocr_image_extension(&entry.ext)
+                && (bulk_skip_standalone_images
+                    || entry.size_bytes > 2 * 1024 * 1024
+                    || entry
+                        .rel_path
+                        .rsplit_once('/')
+                        .map(|(p, _)| photo_album_dirs.contains(&p.to_ascii_lowercase()))
+                        .unwrap_or(false));
             if let Some(&(prev_size, prev_mtime, prev_excl, prev_text, prev_ocr)) =
                 existing.get(&entry.rel_path)
             {
@@ -676,6 +722,7 @@ impl IndexStore {
                 let needs_ocr_retry = !opts.tier1_only
                     && !entry.is_excluded
                     && opts.ocr_enabled
+                    && !is_photo_album_img
                     && prev_text == 0
                     && prev_ocr == 0
                     && is_ocr_candidate_extension(&entry.ext);
@@ -685,7 +732,7 @@ impl IndexStore {
                 }
             }
 
-            if opts.tier1_only || entry.is_excluded {
+            if opts.tier1_only || entry.is_excluded || (!is_doc_or_ocr && entry.size_bytes > 0) {
                 if entry.is_excluded {
                     Self::delete_document_rows(&tx, &entry.rel_path)?;
                 }
@@ -713,10 +760,22 @@ impl IndexStore {
             }
 
             changed += 1;
-            let hashes = compute_file_hashes(&entry.abs_path)?;
+            let hashes = if is_photo_album_img {
+                sbup_ntfs::FileHashes {
+                    blake3: String::new(),
+                    sha256: String::new(),
+                    size_bytes: entry.size_bytes,
+                }
+            } else {
+                compute_file_hashes(&entry.abs_path)?
+            };
             let mut is_text = 0i64;
             let mut ocr_applied = 0i64;
-            let mut content_hash = hashes.blake3[..32].to_string();
+            let mut content_hash = if hashes.blake3.len() >= 32 {
+                hashes.blake3[..32].to_string()
+            } else {
+                blake3::hash(entry.rel_path.as_bytes()).to_hex()[..32].to_string()
+            };
             Self::delete_document_rows(&tx, &entry.rel_path)?;
 
             let mut extracted_doc = if is_extractable_extension(&entry.ext) {
@@ -726,14 +785,19 @@ impl IndexStore {
             };
 
             let clean_ext = normalize_ext(&entry.ext);
-            let base_needs_ocr = match extracted_doc.as_ref() {
-                Some(doc) => {
-                    needs_ocr_fallback(&doc.cleaned_text)
-                        || (clean_ext == "pdf"
-                            && entry.size_bytes > 500_000
-                            && doc.cleaned_text.chars().filter(|c| c.is_alphabetic()).count() < 300)
+            let base_needs_ocr = if is_photo_album_img {
+                false
+            } else {
+                match extracted_doc.as_ref() {
+                    Some(doc) => {
+                        needs_ocr_fallback(&doc.cleaned_text)
+                            || (clean_ext == "pdf"
+                                && entry.size_bytes > 500_000
+                                && doc.cleaned_text.chars().filter(|c| c.is_alphabetic()).count()
+                                    < 300)
+                    }
+                    None => is_ocr_candidate_extension(&entry.ext),
                 }
-                None => is_ocr_candidate_extension(&entry.ext),
             };
 
             if opts.ocr_enabled && is_ocr_candidate_extension(&entry.ext) && base_needs_ocr {
@@ -1595,6 +1659,156 @@ impl IndexStore {
         };
         drop(conn);
         Ok(paths)
+    }
+
+    pub fn list_active_inventory_entries(
+        &self,
+        subpath: &str,
+    ) -> Result<Vec<InventoryEntry>, IndexError> {
+        let (norm_sub, _) = safe_resolve_under_root(
+            &self.root,
+            subpath,
+            ResolveOptions {
+                allow_dot: true,
+                allow_internal: false,
+                allow_quarantine: false,
+            },
+        )?;
+        let conn = self.open_read_connection()?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<InventoryEntry> {
+            Ok(InventoryEntry {
+                rel_path: r.get(0)?,
+                ext: r.get(1)?,
+                size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                mtime_ns: r.get(3)?,
+                content_hash: r.get(4)?,
+            })
+        };
+        let mut out = Vec::new();
+        if norm_sub == "." {
+            let mut stmt = conn.prepare(
+                "SELECT rel_path, ext, size_bytes, mtime_ns, content_hash
+                 FROM files_inventory
+                 WHERE is_excluded = 0
+                 ORDER BY rel_path ASC",
+            )?;
+            for row in stmt.query_map([], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            let prefix = format!("{norm_sub}/%");
+            let mut stmt = conn.prepare(
+                "SELECT rel_path, ext, size_bytes, mtime_ns, content_hash
+                 FROM files_inventory
+                 WHERE is_excluded = 0 AND (rel_path = ?1 OR rel_path LIKE ?2)
+                 ORDER BY rel_path ASC",
+            )?;
+            for row in stmt.query_map(params![norm_sub, prefix], map_row)? {
+                out.push(row?);
+            }
+        }
+        drop(conn);
+        Ok(out)
+    }
+
+    pub fn load_or_extract_media_headers(
+        &self,
+        entries: &[InventoryEntry],
+        photo_album_dirs: &HashSet<String>,
+        max_year: i32,
+    ) -> Result<Vec<MediaHeaderMeta>, IndexError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.open_connection()?;
+        let mut cached_map: HashMap<String, MediaHeaderMeta> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT rel_path, size_bytes, mtime_ns, capture_epoch_sec, iso_date, date_source,
+                        camera_make, camera_model, width, height, media_kind
+                 FROM media_metadata",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let rel_path: String = r.get(0)?;
+                let ext = Path::new(&rel_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(normalize_ext)
+                    .unwrap_or_default();
+                Ok(MediaHeaderMeta {
+                    rel_path,
+                    ext,
+                    size_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                    mtime_ns: r.get(2)?,
+                    capture_epoch_sec: r.get(3)?,
+                    iso_date: r.get(4)?,
+                    date_source: r.get(5)?,
+                    camera_make: r.get(6)?,
+                    camera_model: r.get(7)?,
+                    width: r.get::<_, i64>(8)?.max(0) as u32,
+                    height: r.get::<_, i64>(9)?.max(0) as u32,
+                    media_kind: r.get(10)?,
+                })
+            })?;
+            for row in rows {
+                let m = row?;
+                cached_map.insert(m.rel_path.clone(), m);
+            }
+        }
+
+        let mut reader = MediaHeaderReader::new();
+        let mut out = Vec::with_capacity(entries.len());
+        let mut fresh: Vec<MediaHeaderMeta> = Vec::new();
+        for e in entries {
+            let in_album = e
+                .rel_path
+                .rsplit_once('/')
+                .map(|(p, _)| photo_album_dirs.contains(&p.to_ascii_lowercase()))
+                .unwrap_or(false);
+            if let Some(hit) = cached_map.get(&e.rel_path) {
+                if hit.size_bytes == e.size_bytes && hit.mtime_ns == e.mtime_ns {
+                    let mut cloned = hit.clone();
+                    if in_album && cloned.media_kind == "saved_image" && is_photo_or_raw_ext(&cloned.ext) {
+                        cloned.media_kind = "camera_photo".to_string();
+                    }
+                    out.push(cloned);
+                    continue;
+                }
+            }
+            let abs = self.root.join(e.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let meta = reader.read_header(&abs, &e.rel_path, e.size_bytes, e.mtime_ns, in_album, max_year);
+            fresh.push(meta.clone());
+            out.push(meta);
+        }
+
+        if !fresh.is_empty() {
+            let now_iso = now_utc_iso();
+            let tx = conn.transaction()?;
+            for m in &fresh {
+                tx.execute(
+                    "INSERT OR REPLACE INTO media_metadata(
+                        rel_path, size_bytes, mtime_ns, capture_epoch_sec, iso_date, date_source,
+                        camera_make, camera_model, width, height, media_kind, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        m.rel_path,
+                        m.size_bytes as i64,
+                        m.mtime_ns,
+                        m.capture_epoch_sec,
+                        m.iso_date,
+                        m.date_source,
+                        m.camera_make,
+                        m.camera_model,
+                        m.width as i64,
+                        m.height as i64,
+                        m.media_kind,
+                        now_iso,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(out)
     }
 
     pub fn retrieve_command_candidates(

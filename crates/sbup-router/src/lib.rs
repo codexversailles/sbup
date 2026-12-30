@@ -1,6 +1,8 @@
 pub mod base_model;
 pub mod dates_and_slugs;
 pub mod features;
+pub mod media_events;
+pub mod nondoc;
 pub mod personal;
 
 use std::collections::HashSet;
@@ -22,6 +24,8 @@ pub use dates_and_slugs::{
 pub use features::{
     STRUCT_DIM, extract_head_zone_text, extract_structural_features, ocr_boxes_to_paragraphs,
 };
+pub use media_events::{MediaSortOptions, disambiguate_rows_lockstep, route_media_batch};
+pub use nondoc::{classify_nondoc_category, route_nondoc_metadata_only};
 pub use personal::{
     PERSONAL_HASH_DIM, PERSONAL_TOTAL_DIM, PersonalFolderRouter, PersonalPrediction,
     PersonalTrainConfig, PersonalTrainReport, PersonalTrainingSample, default_personal_model_dir,
