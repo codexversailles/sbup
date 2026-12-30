@@ -6,7 +6,7 @@ I wanted an app that can search inside my messy folders, catch duplicate files w
 
 No chatbot, no cloud subscription, no permanent delete button, and built to stay under `600 MB` of RAM on a regular 4-core laptop with no GPU.
 
-## Where Sbup Is Right Now (Sprint 3.5 Complete)
+## Where Sbup Is Right Now (Sprint 4 Complete)
 
 I am building Sbup in Agile sprints so every piece gets tested on real folders before adding the next layer.
 
@@ -17,7 +17,7 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
 | **Sprint 2** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.26%` plain-text 8-type / `96.02%` confident auto-route / `95.71%` modern plain-text) |
 | **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin 4-thread Win32 default + optional read-only `$MFT`/USN helper + smart auto-exclusions), hardened Office/PDF extractors, Windows built-in OCR with 2D `(x, y)` boxes & `BLAKE3` cache, zero-AI 3-to-5 sentence extractive summaries | **Done** (`39 / 39` Rust tests, `0` warnings, `58,751` files mapped in `0.998 s`, `0 MB` added OCR weights) |
 | **Sprint 3.5** | Zero-body non-document auto-categorizer, atomic app/game/mod/repo bundle protection (`--top-level-only`), header-only photographer & event EXIF date sorter (`nom-exif`, RAW+JPEG+`.xmp` lockstep pairing, SQLite header cache), and `192 KB` seek-sampled journal fingerprinting for `>32 MB` files | **Done** (`41 / 41` Rust tests, `0` warnings, `1,467` real EXIF photos clustered in `2.63 s` warm / `75.3 MB` RAM, `31` bundles / `25,316` internal files protected) |
-| **Sprint 4** | Pure-Rust command model (`~4.2M` INT8 Slot-ID decoder for English, Bisaya, Tagalog, and Taglish + 2-step find-and-move) | Next |
+| **Sprint 4** | Pure-Rust multilingual Command Brain v2 (`2.68M` scratch 4L Slot-Pointer Decoder, `2.62 MB` INT8 `.safetensors`, byte-walk JSON FSM, English/Bisaya/Tagalog/Taglish, 12 tools incl. 2-step `find_and_move` & `propose_sort`, strict prompt airgap, `sbup-cli ask`) | **Done** (`45 / 45` Rust tests, `0` warnings, `93.33%` unseen 600-cmd exact / `99.06%` `propose_move` exact, `100%` valid JSON, `24 / 24` Rust-vs-Python parity, `45.3 ms` release `p50`) |
 | **Sprint 5** | Pure-Rust desktop window UI (`iced` / `eframe` over `sbup-api`, `<600 MB` RAM target) | Planned |
 | **Sprint 6** | Expanded 24+ attack red-team suite, polish, and portable Windows `.exe` release | Planned |
 
@@ -33,7 +33,7 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
   2. Plan commands save a dry-run preview locked with a SHA-256 hash.
   3. Apply only runs when you pass that exact hash back, checks every file right before moving so mid-flight edits abort the whole batch, quarantines duplicates instead of deleting them, and logs every move to SQLite so one `undo` command puts every file back byte-for-byte.
 - **Windows path firewall:** Blocks `..` traversal, backslashes, NTFS Alternate Data Streams (`:stream`), Windows reserved device names (`CON`, `NUL`, `COM1`), trailing dots/spaces, open Office lock files (`~$`), live NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), and executable extensions on file open.
-- **Prompt airgap:** Document body text and search snippets never enter the command planner prompt, and delete commands are refused immediately.
+- **Prompt airgap & offline multilingual Command Brain (`ask`):** Understands plain English, Bisaya/Cebuano, Tagalog, and Taglish commands (`2.68M`-param `2.62 MB` INT8 scratch-trained Slot-Pointer Decoder with a byte-walk JSON state machine) across 12 safe tools (`search_files`, `propose_move`, 2-step `find_and_move`, `propose_sort`, `propose_rename`, `tag_files`, `open_file`, `summarize_file`, `propose_undo`, `flag_dups`, `ask_user`, and `cannot_answer`). Document body text, OCR text, and search snippets never enter the command prompt, candidate filenames are masked out of Pointer-Copy, and delete/wipe/panasa/burahin commands are refused immediately.
 - **8-category modern document sorter (`sort`):** Sorts documents out of the box across 8 everyday groups (`Finance`, `Forms`, `Letters_and_Memos`, `Emails`, `Reports_and_School`, `Specs_and_Manuals`, `Slides_and_Media`, `Resumes`) trained from scratch on 8 public datasets (`HAMMALE/rvl_cdip_OCR`, `docling-project/DocLayNet-v1.2`, `naver-clova-ix/cord-v2`, `mychen76/invoices-and-receipts_ocr_v1`, `nielsr/funsd-layoutlmv3`, `corbt/enron-emails`, `InferencePrince555/Resume-Dataset`, and `fancyzhx/ag_news`). Strips software version strings (`v3.4.27`, `SDK 1.6.29`) and IP addresses so they never turn into fake future dates, preserves all office and image extensions, and leaves uncertain files untouched in place by default.
 - **"Teach It My Folders" (`teach`) & continual learning (`feedback`):** Learns any existing personal folder layout in pure Rust in milliseconds (`<10 s` target, zero Python or cloud calls, `<2 MB` `.safetensors`). Fixing one file via `feedback` updates the local model in `<5 ms` so the next similar file goes straight to your chosen folder, and undoing a batch sort automatically lowers confidence on the reverted mapping.
 - **Zero-body non-document sorter & atomic bundle guard (`sort --mode all|nondocs`, `--top-level-only`):** Sorts loose non-document files (`Archives`, `Installers`, `Audio`, `Videos`, `Design_and_3D`, `Fonts`, and opt-in `--include-code` for `Code_and_Data`) using `0` file-body reads while automatically detecting and locking extracted app, game, mod, and code repository folders (`.git`, `Cargo.toml`, `package.json`, `composer.json`, `.sln`, `.exe` + `.dll`/`.pak`) so their internal files are never moved out of place.
@@ -42,9 +42,14 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
 
 ## Verified Numbers (Intel i5-1155G7, 4 Cores, No GPU, Windows 11)
 
-- **Workspace tests:** `41 / 41` passed (`0` compiler or Cargo warnings, `16 / 16` Rust-vs-Python golden router parity cases, live `Windows.Media.Ocr` + `BLAKE3` cache, prompt-airgap, EXIF event clustering + RAW/sidecar lockstep + bundle protection, and `34 MB` seek-fingerprint TOCTOU tamper detection)
+- **Workspace tests:** `45 / 45` passed (`0` compiler or Cargo warnings, `24 / 24` Rust-vs-Python Brain v2 golden parity cases, `16 / 16` Rust-vs-Python golden router parity cases, live `Windows.Media.Ocr` + `BLAKE3` cache, prompt-airgap, EXIF event clustering + RAW/sidecar lockstep + bundle protection, case-only rename + duplicate-tag guards, and `34 MB` seek-fingerprint TOCTOU tamper detection)
+- **Multilingual Command Brain v2 (`2.68M` scratch Slot-Pointer Decoder, `2.622 MB` INT8 `.safetensors`, 600 unseen commands over 662 disjoint unseen vocab words):**
+  - Overall unseen exact match: `93.33%` (`98.67%` tool accuracy, `100.0%` schema-valid JSON, `best_val_loss = 0.01574`)
+  - `propose_move` unseen exact match: `99.06%` (up from `40.15%` in Stage 5); `propose_sort`, `propose_undo`, `open_file`, `summarize_file`, `flag_dups`: `100.0%` each
+  - Per-language unseen exact match: English `93.26%`, Bisaya/Cebuano `93.10%`, Tagalog `93.16%`, Taglish `94.12%`
+  - Pure-Rust release inference (`AVX2+FMA` runtime dispatch + zero-alloc KV-cache + byte-walk FSM): `45.30 ms` median (`26.19 ms` min, `69.48 ms` max; `4.0x` faster than PyTorch `180.82 ms`), `51.7 MB` peak CLI RAM (`<600 MB` budget), `24 / 24` exact Rust-vs-Python parity
 - **Red-team security checks blocked:** `16 / 16` (`100%`, including a live Windows `mklink /J` junction escape and zero unapproved file moves)
-- **Release binaries:** `sbup-cli.exe` (`7.01 MB`), optional read-only `sbup-mft-helper.exe` (`0.40 MB`)
+- **Release binaries:** `sbup-cli.exe` (`8.11 MB`), optional read-only `sbup-mft-helper.exe` (`0.40 MB`)
 - **Large messy mixed-folder stress test (`51,879` real files / `69.06 GB`, read-only `--app-data-db`):**
   - `drive-map` (no-admin 4-thread Win32): `989.0 ms` (`57.3 MB` peak RAM)
   - Cold `scan` + `86` OCR pages: `58.86 s` (`429.1 MB` peak RAM, `61.8 MB` SQLite DB); warm re-scan `2.21 s` (`75.8 MB` peak RAM)
@@ -87,6 +92,10 @@ Run the self-contained 400-file throwaway benchmark (cleans up its own temp fold
 Run read-only drive mapping, scanning, OCR inspection, summaries, search, sorting, and duplicate checks on a folder (adding `--app-data-db` keeps the SQLite index under `%LOCALAPPDATA%\Sbup\indexes\` so no hidden folders are placed inside your directory):
 
 ```powershell
+.\target\release\sbup-cli.exe ask --root "C:\path\to\folder" --command "pangitaa ang acceptance letter" --app-data-db
+.\target\release\sbup-cli.exe ask --root "C:\path\to\folder" --command "sort my photos by event and split raw" --app-data-db
+.\target\release\sbup-cli.exe ask --root "C:\path\to\folder" --command "find my invoices pdf and move them to Finance" --app-data-db
+.\target\release\sbup-cli.exe ask --root "C:\path\to\folder" --command "burahin mo yung report.pdf" --app-data-db
 .\target\release\sbup-cli.exe drive-map --root "C:\path\to\folder" --top 15 --app-data-db
 .\target\release\sbup-cli.exe scan --root "C:\path\to\folder" --app-data-db
 .\target\release\sbup-cli.exe search --root "C:\path\to\folder" --query "invoice" --top-k 5 --app-data-db
@@ -119,8 +128,8 @@ Preview, apply, and undo a move:
 - `crates/sbup-journal`: Content-hashed dry-run manifests (`MOVE`, `RENAME`, `QUARANTINE`, `TAG`), pre-flight TOCTOU verification (full hash `<= 32 MB`, `192 KB` seek-sampled hash `> 32 MB`), and SQLite undo journal (`rusqlite 0.44.0`).
 - `crates/sbup-index`: SQLite WAL + `drive_volumes` + `ocr_cache` (`BLAKE3`) + `media_metadata` + `summary_cache` + FTS5 + dynamic `sqlite-vec 0.1.9` (`vec_int8`) hybrid search and pure-Rust MinHash LSH + SpotSigs duplicate detector.
 - `crates/sbup-router`: Pure-Rust modern 8-type document sorter (`safetensors` 14-subhead-to-8-base NB-SVM/SVC/LR + 88d spatial features fed by live OCR boxes), zero-body non-doc metadata sorter, photographer & event EXIF date clusterer with RAW+JPEG+`.xmp` lockstep disambiguation, `vX.Y.Z`-safe date extractor, `<10 s` open-set `DOC`+`ADB` personal folder trainer, and `<5 ms` SQLite `routing_feedback` continual learner.
-- `crates/sbup-engine` & `crates/sbup-cli`: Airgapped engine coordinator, terminal runner (`scan`, `drive-map`, `search`, `summarize`, `ocr`, `dedup`, `teach`, `sort`, `feedback`, `plan-move`, `apply`, `undo`, `journal`, `bench`), and red-team + Sprint 2 + Sprint 3 integration test suites.
-- `crates/sbup-brain`: Ready crate shell for Sprint 4.
+- `crates/sbup-engine` & `crates/sbup-cli`: Airgapped engine coordinator, terminal runner (`ask`, `scan`, `drive-map`, `search`, `summarize`, `ocr`, `dedup`, `teach`, `sort`, `feedback`, `plan-move`, `apply`, `undo`, `journal`, `bench`), and red-team + Sprint 2 + Sprint 3 + Sprint 3.5 + Sprint 4 integration test suites.
+- `crates/sbup-brain`: Pure-Rust Command Brain v2 (`candle-core 0.11.1` tensor validation + runtime-dispatched AVX2+FMA KV-cache Slot-Pointer Decoder, byte-walk BPE JSON FSM, symbolic `when` date expansion, and strict prompt airgap).
 
 ## License
 

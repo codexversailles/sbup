@@ -37,3 +37,4 @@ tempfile = "3.14"
 notify = "9.0.1"
 windows = "0.101.0"
 nom-exif = "3.8.3"
+candle-core = { version = "0.11.1", default-features = false }

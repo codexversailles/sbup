@@ -239,6 +239,36 @@
       "additionalProperties": false,
       "required": ["tool", "args"],
       "properties": {
+        "tool": { "const": "propose_sort" },
+        "args": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "anyOf": [
+                { "type": "string", "enum": ["docs", "photos", "nondocs", "all"] },
+                { "type": "null" }
+              ]
+            },
+            "folder_slot": {
+              "anyOf": [
+                { "type": "string", "pattern": "^D[0-7]$" },
+                { "type": "null" }
+              ]
+            },
+            "group_events": { "type": "boolean" },
+            "top_level_only": { "type": "boolean" },
+            "split_raw": { "type": "boolean" },
+            "by_camera": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "args"],
+      "properties": {
         "tool": { "const": "ask_user" },
         "args": {
           "type": "object",

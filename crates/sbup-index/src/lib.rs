@@ -56,7 +56,11 @@ const CMD_EXTRA_STOPWORDS: &[&str] = &[
     "move", "put", "file", "files", "relocate", "transfer", "place", "shift", "send", "folder",
     "folders", "directory", "archive", "find", "search", "look", "locate", "check", "duplicates",
     "duplicate", "dupes", "please", "pls", "hey", "could", "you", "my", "all", "over", "under",
-    "inside", "rename", "tag", "open", "summarize", "undo",
+    "inside", "rename", "tag", "open", "summarize", "undo", "sort", "organize", "photos",
+    "pictures", "images", "events", "docs", "documents", "pangitaa", "asa", "ibalhin", "ibutang",
+    "usba", "ngalan", "ablihi", "hulagway", "litrato", "hanapin", "ilipat", "palitan", "pangalan",
+    "buksan", "ibuod", "ayusin", "ibalik", "ang", "mga", "sa", "ug", "nga", "gikan", "padulong",
+    "yung", "mula", "papunta", "ito", "iyan", "ni", "ng", "ko", "mo", "nako", "tanang", "lahat",
 ];
 
 #[derive(Debug, Error)]
@@ -190,6 +194,8 @@ pub struct CandidateSlots {
     pub file_slots: Vec<(String, String)>,
     pub folder_slots: Vec<(String, String)>,
     pub basename_to_paths: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub ambiguous_slots: Vec<String>,
     pub all_file_count: usize,
 }
 
@@ -1909,6 +1915,17 @@ impl IndexStore {
                     score += 14;
                 }
                 score += (cmd_tokens.intersection(&r_toks).count() as i32) * 3;
+                let prefix_hits = cmd_tokens
+                    .iter()
+                    .filter(|ct| {
+                        ct.len() >= 4
+                            && !r_toks.contains(*ct)
+                            && r_toks
+                                .iter()
+                                .any(|rt| rt.len() >= 4 && (rt.starts_with(ct.as_str()) || ct.starts_with(rt.as_str())))
+                    })
+                    .count() as i32;
+                score += prefix_hits * 2;
                 (-score, rel.matches('/').count(), rel.clone())
             })
             .collect();
@@ -1920,12 +1937,148 @@ impl IndexStore {
             .map(|(i, (_, _, rel))| (format!("F{i}"), rel))
             .collect();
 
+        let ambiguous_slots: Vec<String> = file_slots
+            .iter()
+            .filter_map(|(id, rel)| {
+                let rl = rel.to_lowercase();
+                let (parent, base) = match rl.rsplit_once('/') {
+                    Some((p, b)) => (p, b),
+                    None => ("", rl.as_str()),
+                };
+                let dup_count = basename_to_paths
+                    .get(base)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let parent_mentioned = !parent.is_empty()
+                    && (cmd_lower.contains(parent)
+                        || parent
+                            .rsplit('/')
+                            .next()
+                            .map(|seg| seg.len() >= 3 && cmd_lower.contains(seg))
+                            .unwrap_or(false));
+                if dup_count > 1 && !parent_mentioned {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         Ok(CandidateSlots {
             file_slots,
             folder_slots,
             basename_to_paths,
+            ambiguous_slots,
             all_file_count: all_paths.len(),
         })
+    }
+
+    pub fn search_inventory_metadata(
+        &self,
+        query: &str,
+        ext: Option<&str>,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, IndexError> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, ext, size_bytes, mtime_ns, content_hash
+             FROM files_inventory
+             ORDER BY rel_path ASC",
+        )?;
+        let entries: Vec<InventoryEntry> = stmt
+            .query_map([], |r| {
+                Ok(InventoryEntry {
+                    rel_path: r.get(0)?,
+                    ext: r.get(1)?,
+                    size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    mtime_ns: r.get(3)?,
+                    content_hash: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+        let ext_filter = ext
+            .map(|e| normalize_ext(e))
+            .filter(|e| !e.is_empty());
+        let from_ns = date_from.and_then(|d| iso_date_to_epoch_ns(d, false));
+        let to_ns = date_to.and_then(|d| iso_date_to_epoch_ns(d, true));
+        let q_tokens: Vec<String> = fts_token_re()
+            .find_iter(query)
+            .map(|m| m.as_str().to_ascii_lowercase())
+            .filter(|t| {
+                t.len() >= 2
+                    && !FTS_STOPWORDS.contains(&t.as_str())
+                    && !CMD_EXTRA_STOPWORDS.contains(&t.as_str())
+            })
+            .collect();
+        let ext_words: &[&str] = &[
+            "pdf", "pdfs", "docx", "doc", "docs", "xlsx", "pptx", "txt", "md", "csv", "jpg",
+            "jpgs", "jpeg", "png", "pngs", "mp4", "mov", "mp3", "zip", "zips", "exe", "msi",
+            "arw", "cr2", "cr3", "nef", "dng",
+        ];
+        let name_tokens: Vec<&String> = q_tokens
+            .iter()
+            .filter(|t| !ext_words.contains(&t.as_str()))
+            .collect();
+
+        let mut scored: Vec<(i32, String)> = Vec::new();
+        for e in entries {
+            let skip_dir = e.rel_path.split('/').any(|seg| {
+                matches!(
+                    seg.to_ascii_lowercase().as_str(),
+                    ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | ".sbup" | ".sbup_quarantine"
+                )
+            });
+            if skip_dir {
+                continue;
+            }
+            let clean_ext = normalize_ext(&e.ext);
+            if let Some(ref want_ext) = ext_filter {
+                let matches_ext = clean_ext == *want_ext
+                    || (want_ext == "jpg" && clean_ext == "jpeg")
+                    || (want_ext == "jpeg" && clean_ext == "jpg");
+                if !matches_ext {
+                    continue;
+                }
+            }
+            if let Some(lo) = from_ns {
+                if e.mtime_ns < lo {
+                    continue;
+                }
+            }
+            if let Some(hi) = to_ns {
+                if e.mtime_ns > hi {
+                    continue;
+                }
+            }
+            if name_tokens.is_empty() {
+                if ext_filter.is_some() || from_ns.is_some() || to_ns.is_some() {
+                    scored.push((-1, e.rel_path));
+                }
+                continue;
+            }
+            let rl = e.rel_path.to_ascii_lowercase();
+            let hits = name_tokens
+                .iter()
+                .filter(|tok| {
+                    let s = tok.as_str();
+                    rl.contains(s)
+                        || (s.len() >= 4 && s.ends_with('s') && rl.contains(&s[..s.len() - 1]))
+                })
+                .count() as i32;
+            if hits > 0 {
+                scored.push((-hits, e.rel_path));
+            }
+        }
+        scored.sort();
+        Ok(scored
+            .into_iter()
+            .take(limit.max(1))
+            .map(|(_, rel)| rel)
+            .collect())
     }
 }
 

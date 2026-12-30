@@ -5,3 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+candle-core.workspace = true
+safetensors.workspace = true
+sbup-contracts = { path = "../sbup-contracts" }
+sbup-index = { path = "../sbup-index" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

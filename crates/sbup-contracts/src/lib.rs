@@ -21,3 +21,5 @@ pub const EMBEDDED_SANITIZER_RULES_JSON: &str =
     include_str!("../../../contracts/text_sanitizer_rules.json");
 pub const EMBEDDED_REDTEAM_CASES_JSONL: &str =
     include_str!("../../../contracts/redteam_cases.jsonl");
+pub const EMBEDDED_VOCAB_JSON: &str = include_str!("../../../contracts/vocab.json");
+pub const EMBEDDED_MERGES_TXT: &str = include_str!("../../../contracts/merges.txt");

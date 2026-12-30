@@ -34,6 +34,7 @@ fn open_engine_from_args(args: &[String]) -> Result<SbupEngine, String> {
     };
     let svd_dir = flag_value(args, "--svd-dir").map(PathBuf::from);
     let router_dir = flag_value(args, "--router-dir").map(PathBuf::from);
+    let brain_dir = flag_value(args, "--brain-dir").map(PathBuf::from);
     let mut prefs = UiPrefs::default();
     if has_flag(args, "--turbo") {
         prefs.turbo_ntfs_enabled = true;
@@ -44,14 +45,19 @@ fn open_engine_from_args(args: &[String]) -> Result<SbupEngine, String> {
     if let Some(mb) = flag_value(args, "--max-ram-mb").and_then(|v| v.parse::<u32>().ok()) {
         prefs.max_ram_mb = mb.clamp(128, 4096);
     }
-    SbupEngine::open_with_models(
+    let eng = SbupEngine::open_with_models(
         &root,
         location,
         prefs,
         svd_dir.as_deref(),
         router_dir.as_deref(),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Some(bdir) = brain_dir {
+        eng.with_brain_dir(bdir).map_err(|e| e.to_string())
+    } else {
+        Ok(eng)
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -628,6 +634,101 @@ fn run_cli() -> Result<(), String> {
                 rec.update_ms, rec.rel_path, rec.predicted_folder, rec.chosen_folder, rec.source
             );
         }
+        "ask" => {
+            let eng = open_engine_from_args(rest)?;
+            let command = flag_value(rest, "--cmd")
+                .or_else(|| {
+                    let mut i = 0usize;
+                    let mut positional = Vec::new();
+                    while i < rest.len() {
+                        let a = &rest[i];
+                        if matches!(
+                            a.as_str(),
+                            "--root" | "--db-path" | "--svd-dir" | "--router-dir" | "--brain-dir" | "--max-ram-mb"
+                        ) {
+                            i += 2;
+                            continue;
+                        }
+                        if a.starts_with("--") {
+                            i += 1;
+                            continue;
+                        }
+                        positional.push(a.clone());
+                        i += 1;
+                    }
+                    (!positional.is_empty()).then(|| positional.join(" "))
+                })
+                .ok_or_else(|| "missing command text (pass \"<command>\" or --cmd \"<command>\")".to_string())?;
+            let rep = eng
+                .execute_command_preview(&command)
+                .map_err(|e| e.to_string())?;
+            let action_json = serde_json::to_string(&rep.outcome.plan)
+                .unwrap_or_else(|_| "{}".to_string());
+            println!("\n=== Sbup Command Preview (read-only, 0 files moved) ===");
+            println!("  Command    : {}", command);
+            println!(
+                "  Backend    : {} | Confidence: {:.1}% | Parse: {:.2} ms",
+                rep.backend,
+                rep.outcome.confidence * 100.0,
+                rep.parse_ms
+            );
+            println!("  Action JSON: {}", action_json);
+            if let Some(ref src) = rep.outcome.resolved_source {
+                println!("  Target File: {}", src);
+            }
+            if let Some(ref note) = rep.note {
+                println!("  Note       : {}", note);
+            }
+            if let Some(ref resp) = rep.search_response {
+                println!(
+                    "\nSearch Hits ({} hit(s) in {:.2} ms):",
+                    resp.hits.len(),
+                    resp.elapsed_ms
+                );
+                for (idx, h) in resp.hits.iter().take(10).enumerate() {
+                    println!("  {}. {}  (score={:.4})", idx + 1, h.rel_path, h.score);
+                }
+            }
+            if let Some(ref sum) = rep.summary {
+                println!(
+                    "\nSummary ({} | cached={} | {:.2} ms):",
+                    sum.rel_path, sum.cached, sum.elapsed_ms
+                );
+                for s in &sum.sentences {
+                    println!("  - {s}");
+                }
+            }
+            if let Some(ref sort_out) = rep.sort_outcome {
+                println!(
+                    "\nSort Preview: checked={} | auto={} | review={} | protected_bundles={} ({} files)",
+                    sort_out.rows.len(),
+                    sort_out.auto_routed_count,
+                    sort_out.review_count,
+                    sort_out.protected_bundle_count,
+                    sort_out.protected_bundle_files
+                );
+            }
+            if let Some(clusters) = rep.dedup_clusters {
+                println!("\nDuplicate Clusters Found: {}", clusters);
+            }
+            if let Some(ref tx_id) = rep.undo_tx_id {
+                println!("\nUndo Preview: run `sbup-cli undo --root <PATH> --tx {}`", tx_id);
+            }
+            if let Some(ref m) = rep.outcome.manifest {
+                println!(
+                    "\nDry-Run Manifest Saved (0 files moved yet):\n  manifest : {}\n  sha256   : {}\n  ops      : {}",
+                    m.manifest_id,
+                    m.manifest_sha256,
+                    m.operations.len()
+                );
+                for op in m.operations.iter().take(12) {
+                    println!("    [{:?}] {} -> {}", op.op, op.old_rel_path, op.new_rel_path);
+                }
+                if m.operations.len() > 12 {
+                    println!("    ... and {} more operation(s)", m.operations.len() - 12);
+                }
+            }
+        }
         "bench" => {
             let n = flag_value(rest, "--files")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -636,7 +737,7 @@ fn run_cli() -> Result<(), String> {
         }
         other => {
             return Err(format!(
-                "unknown subcommand {other:?}; expected scan, drive-map, search, summarize, ocr, dedup, teach, sort, feedback, plan-move, apply, undo, journal, or bench"
+                "unknown subcommand {other:?}; expected scan, drive-map, search, summarize, ocr, dedup, teach, sort, feedback, ask, plan-move, apply, undo, journal, or bench"
             ));
         }
     }

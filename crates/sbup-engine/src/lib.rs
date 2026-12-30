@@ -3,7 +3,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use sbup_api::{EngineCommand, EngineEvent, SearchHitView, SearchQuery, UiPrefs};
+use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
     AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason, DryRunManifestV2, ManifestKind,
     OperationKind, PlannedOperationV2, RoutePlanV2, RouteSource,
@@ -56,6 +59,8 @@ pub enum EngineError {
     Extract(#[from] ExtractError),
     #[error(transparent)]
     Router(#[from] RouterError),
+    #[error(transparent)]
+    Brain(#[from] BrainError),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -153,6 +158,19 @@ pub struct CommandPlanOutcome {
     pub manifest: Option<DryRunManifestV2>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandPreviewReport {
+    pub outcome: CommandPlanOutcome,
+    pub backend: String,
+    pub parse_ms: f64,
+    pub search_response: Option<SearchResponse>,
+    pub summary: Option<SummaryResult>,
+    pub sort_outcome: Option<SortPlanOutcome>,
+    pub dedup_clusters: Option<usize>,
+    pub undo_tx_id: Option<String>,
+    pub note: Option<String>,
+}
+
 pub fn default_app_data_db_path(root: impl AsRef<Path>) -> Result<PathBuf, EngineError> {
     let canon = canonicalize_root(root)?;
     let key = blake3::hash(canon.to_string_lossy().to_lowercase().as_bytes()).to_hex();
@@ -178,6 +196,86 @@ pub fn discover_default_svd_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn discover_default_brain_v2_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = env::var("SBUP_BRAIN_V2_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("brain_v2_config.json").is_file()
+            && p.join("brain_v2_int8.safetensors").is_file()
+        {
+            return Some(p);
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("models/brain_v2"));
+            candidates.push(dir.join("../../models/brain_v2"));
+        }
+    }
+    candidates.push(manifest_dir.join("../../models/brain_v2"));
+    for cand in candidates {
+        if cand.join("brain_v2_config.json").is_file()
+            && cand.join("brain_v2_int8.safetensors").is_file()
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn today_utc_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn validate_rename_filename(new_stem: &str, ext: &str) -> Result<String, EngineError> {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean_ext.is_empty() {
+        return Err(EngineError::InvalidArgument(
+            "source missing extension".to_string(),
+        ));
+    }
+    let mut stem = new_stem.trim().to_string();
+    let suffix = format!(".{clean_ext}");
+    if stem.to_ascii_lowercase().ends_with(&suffix) && stem.len() > suffix.len() {
+        stem.truncate(stem.len() - suffix.len());
+        stem = stem.trim().to_string();
+    }
+    if stem.is_empty()
+        || stem.len() > 120
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains(':')
+        || stem.contains("..")
+        || stem.ends_with('.')
+        || stem.ends_with(' ')
+        || stem.chars().any(|c| {
+            (c as u32) <= 0x1F || c == '\x7f' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return Err(EngineError::InvalidArgument(format!(
+            "invalid rename stem: {new_stem:?}"
+        )));
+    }
+    let candidate = format!("{stem}.{clean_ext}");
+    validate_relative_path(&candidate, ResolveOptions::default())?;
+    Ok(candidate)
 }
 
 pub fn is_destructive_command(text: &str) -> bool {
@@ -213,20 +311,29 @@ pub struct SbupEngine {
     journal: Option<UndoJournalManager>,
     svd_dir: Option<PathBuf>,
     router_v2_dir: Option<PathBuf>,
+    brain_v2_dir: Option<PathBuf>,
     personal_model_dir: Option<PathBuf>,
     router: Option<Mutex<HybridDocumentRouter>>,
+    brain: Option<Mutex<CommandBrain>>,
 }
 
 impl SbupEngine {
     pub fn new(prefs: UiPrefs) -> Self {
+        let brain_v2_dir = discover_default_brain_v2_dir();
+        let brain = brain_v2_dir
+            .as_deref()
+            .and_then(|d| CommandBrain::load(d).ok())
+            .map(Mutex::new);
         Self {
             prefs,
             index: None,
             journal: None,
             svd_dir: discover_default_svd_dir(),
             router_v2_dir: discover_default_router_v2_dir(),
+            brain_v2_dir,
             personal_model_dir: None,
             router: None,
+            brain,
         }
     }
 
@@ -250,12 +357,17 @@ impl SbupEngine {
         let resolved_router = router_v2_dir
             .map(Path::to_path_buf)
             .or_else(discover_default_router_v2_dir);
+        let resolved_brain = discover_default_brain_v2_dir();
         let store = IndexStore::open(&root, location, resolved_svd.as_deref())?;
         let journal = UndoJournalManager::new(store.root(), store.db_path())?;
         let personal_dir = default_personal_model_dir(store.db_path());
 
         let base_model = match resolved_router.as_deref() {
             Some(dir) => BaseModernRouter::load(dir, true).ok(),
+            None => None,
+        };
+        let brain_model = match resolved_brain.as_deref() {
+            Some(dir) => CommandBrain::load(dir).ok().map(Mutex::new),
             None => None,
         };
         let personal_model = PersonalFolderRouter::load_artifacts(&personal_dir)?
@@ -275,9 +387,23 @@ impl SbupEngine {
             journal: Some(journal),
             svd_dir: resolved_svd,
             router_v2_dir: resolved_router,
+            brain_v2_dir: resolved_brain,
             personal_model_dir: Some(personal_dir),
             router: Some(Mutex::new(hybrid)),
+            brain: brain_model,
         })
+    }
+
+    pub fn with_brain_dir(mut self, dir: impl AsRef<Path>) -> Result<Self, EngineError> {
+        let p = dir.as_ref().to_path_buf();
+        let loaded = CommandBrain::load(&p)?;
+        self.brain_v2_dir = Some(p);
+        self.brain = Some(Mutex::new(loaded));
+        Ok(self)
+    }
+
+    pub fn has_command_brain(&self) -> bool {
+        self.brain.is_some()
     }
 
     pub fn prefs(&self) -> &UiPrefs {
@@ -451,7 +577,7 @@ impl SbupEngine {
             .extension()
             .and_then(|e| e.to_str())
             .ok_or_else(|| EngineError::InvalidArgument("source missing extension".to_string()))?;
-        let safe_name = sanitize_filename_slug(new_stem, ext, 64)?;
+        let safe_name = validate_rename_filename(new_stem, ext)?;
         let new_rel = match norm_old.rsplit_once('/') {
             Some((parent, _)) => format!("{parent}/{safe_name}"),
             None => safe_name,
@@ -519,26 +645,449 @@ impl SbupEngine {
         Ok(DedupPlanOutcome { report, manifest })
     }
 
+    fn resolve_slot_file(slots: &CandidateSlots, slot_id: &str) -> Option<String> {
+        slots
+            .file_slots
+            .iter()
+            .find(|(id, _)| id == slot_id)
+            .map(|(_, rel)| rel.clone())
+    }
+
+    fn resolve_slot_folder(slots: &CandidateSlots, slot_id: &str) -> Option<String> {
+        slots
+            .folder_slots
+            .iter()
+            .find(|(id, _)| id == slot_id)
+            .map(|(_, fld)| fld.clone())
+    }
+
+    fn propose_find_and_move_plan(
+        &self,
+        query: &str,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
+        ext: Option<&str>,
+        target_folder: &str,
+    ) -> Result<Option<DryRunManifestV2>, EngineError> {
+        let store = self.index()?;
+        let journal = self.journal()?;
+        let norm_folder = validate_relative_path(target_folder, ResolveOptions::default())?;
+        let all_inventory = store.list_inventory_paths(".")?;
+        let protected_bundles = detect_protected_bundles(&all_inventory);
+        let mut occupied: HashSet<String> = all_inventory
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+
+        let mut matched_paths: Vec<String> = Vec::new();
+        let mut seen_matched: HashSet<String> = HashSet::new();
+        if let Ok(resp) = store.search_files(&SearchQuery {
+            query: query.to_string(),
+            date_from: date_from.map(str::to_string),
+            date_to: date_to.map(str::to_string),
+            ext: ext.map(str::to_string),
+            top_k: 50,
+        }) {
+            for hit in resp.hits {
+                let k = hit.rel_path.to_ascii_lowercase();
+                if seen_matched.insert(k) {
+                    matched_paths.push(hit.rel_path);
+                }
+            }
+        }
+        if matched_paths.is_empty() || ext.is_some() || date_from.is_some() || date_to.is_some() {
+            if let Ok(meta_hits) =
+                store.search_inventory_metadata(query, ext, date_from, date_to, 50)
+            {
+                for rel in meta_hits {
+                    let k = rel.to_ascii_lowercase();
+                    if seen_matched.insert(k) {
+                        matched_paths.push(rel);
+                    }
+                }
+            }
+        }
+
+        let mut ops: Vec<PlannedOperationV2> = Vec::new();
+        for src_rel in matched_paths.into_iter().take(50) {
+            if find_enclosing_bundle(&src_rel, &protected_bundles).is_some() {
+                continue;
+            }
+            let cur_parent = src_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            if cur_parent.eq_ignore_ascii_case(&norm_folder) {
+                continue;
+            }
+            let base = src_rel.rsplit('/').next().unwrap_or(&src_rel);
+            let (stem, ext_part) = base
+                .rsplit_once('.')
+                .map(|(s, e)| (s, Some(e)))
+                .unwrap_or((base, None));
+            let mut n = 1usize;
+            let dest_rel = loop {
+                let fname = if n == 1 {
+                    base.to_string()
+                } else if let Some(e) = ext_part {
+                    format!("{stem}_{n}.{e}")
+                } else {
+                    format!("{stem}_{n}")
+                };
+                let cand = format!("{norm_folder}/{fname}");
+                let cand_low = cand.to_ascii_lowercase();
+                if !occupied.contains(&cand_low) {
+                    occupied.insert(cand_low);
+                    break cand;
+                }
+                n += 1;
+            };
+            if let Ok(op) = journal.build_operation_from_disk(
+                OperationKind::Move,
+                &src_rel,
+                &dest_rel,
+                None,
+                format!("find_and_move:{query}"),
+                0.95,
+            ) {
+                ops.push(op);
+            }
+        }
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(journal.save_manifest(ManifestKind::FindAndMove, ops)?))
+    }
+
     pub fn propose_command_plan(&self, command: &str) -> Result<CommandPlanOutcome, EngineError> {
+        Ok(self.execute_command_preview(command)?.outcome)
+    }
+
+    pub fn execute_command_preview(
+        &self,
+        command: &str,
+    ) -> Result<CommandPreviewReport, EngineError> {
         let store = self.index()?;
         if store.list_inventory_paths(".")?.is_empty() {
             store.refresh_index(".")?;
         }
         let slots = store.retrieve_command_candidates(command, 12, 8)?;
-        let prompt_text = build_airgapped_slot_prompt(command, &slots);
+        let fallback_prompt = build_airgapped_slot_prompt(command, &slots);
 
         if is_destructive_command(command) {
-            return Ok(CommandPlanOutcome {
-                plan: ActionPlanV2::CannotAnswer {
-                    reason: CannotAnswerReason::UnsupportedOperation,
+            return Ok(CommandPreviewReport {
+                outcome: CommandPlanOutcome {
+                    plan: ActionPlanV2::CannotAnswer {
+                        reason: CannotAnswerReason::UnsupportedOperation,
+                    },
+                    confidence: 1.0,
+                    prompt_text: fallback_prompt,
+                    resolved_source: None,
+                    manifest: None,
                 },
-                confidence: 1.0,
-                prompt_text,
-                resolved_source: None,
-                manifest: None,
+                backend: "destructive_guard".to_string(),
+                parse_ms: 0.05,
+                search_response: None,
+                summary: None,
+                sort_outcome: None,
+                dedup_clusters: None,
+                undo_tx_id: None,
+                note: Some("Delete commands are permanently disabled in Sbup.".to_string()),
             });
         }
 
+        let (mut plan, confidence, prompt_text, backend, parse_ms) = if let Some(ref lock) =
+            self.brain
+        {
+            let guard = lock
+                .lock()
+                .map_err(|_| EngineError::InvalidArgument("brain lock poisoned".to_string()))?;
+            let out = guard.parse_command(command, &slots, &today_utc_iso())?;
+            (
+                out.plan,
+                out.tool_confidence,
+                out.prompt_text,
+                "candle_brain_v2".to_string(),
+                out.elapsed_ms,
+            )
+        } else {
+            let rule_out = self.propose_command_plan_rules(command, &slots, fallback_prompt)?;
+            return Ok(CommandPreviewReport {
+                outcome: rule_out,
+                backend: "rule_fallback".to_string(),
+                parse_ms: 0.2,
+                search_response: None,
+                summary: None,
+                sort_outcome: None,
+                dedup_clusters: None,
+                undo_tx_id: None,
+                note: None,
+            });
+        };
+
+        let mut resolved_source: Option<String> = None;
+        let mut manifest: Option<DryRunManifestV2> = None;
+        let mut search_response: Option<SearchResponse> = None;
+        let mut summary: Option<SummaryResult> = None;
+        let mut sort_outcome: Option<SortPlanOutcome> = None;
+        let mut dedup_clusters: Option<usize> = None;
+        let mut undo_tx_id: Option<String> = None;
+        let mut note: Option<String> = None;
+
+        match plan.clone() {
+            ActionPlanV2::SearchFiles {
+                query,
+                date_from,
+                date_to,
+                ext,
+                ..
+            } => {
+                let resp = self.search_files(&SearchQuery {
+                    query,
+                    date_from,
+                    date_to,
+                    ext,
+                    top_k: 10,
+                })?;
+                search_response = Some(resp);
+            }
+            ActionPlanV2::ProposeMove {
+                file_slot,
+                folder_slot,
+                new_folder,
+            } => {
+                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
+                    let dst = folder_slot
+                        .as_deref()
+                        .and_then(|d| Self::resolve_slot_folder(&slots, d))
+                        .or(new_folder);
+                    if let Some(target_folder) = dst {
+                        match self.propose_move_plan(&src_rel, &target_folder, "command_move") {
+                            Ok(m) => {
+                                resolved_source = Some(src_rel);
+                                manifest = Some(m);
+                            }
+                            Err(e) => {
+                                resolved_source = Some(src_rel);
+                                note = Some(e.to_string());
+                            }
+                        }
+                    } else {
+                        plan = ActionPlanV2::AskUser {
+                            reason: AbstainReason::MissingDestination,
+                        };
+                    }
+                } else {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingFile,
+                    };
+                }
+            }
+            ActionPlanV2::FindAndMove {
+                query,
+                date_from,
+                date_to,
+                ext,
+                folder_slot,
+                new_folder,
+            } => {
+                let dst = folder_slot
+                    .as_deref()
+                    .and_then(|d| Self::resolve_slot_folder(&slots, d))
+                    .or(new_folder);
+                if let Some(target_folder) = dst {
+                    if let Some(m) = self.propose_find_and_move_plan(
+                        &query,
+                        date_from.as_deref(),
+                        date_to.as_deref(),
+                        ext.as_deref(),
+                        &target_folder,
+                    )? {
+                        manifest = Some(m);
+                    } else {
+                        plan = ActionPlanV2::AskUser {
+                            reason: AbstainReason::MissingFile,
+                        };
+                        note = Some(format!("No movable files matched {query:?}."));
+                    }
+                } else {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingDestination,
+                    };
+                }
+            }
+            ActionPlanV2::ProposeSort {
+                mode,
+                folder_slot,
+                group_events,
+                top_level_only,
+                split_raw,
+                by_camera,
+            } => {
+                let subpath = folder_slot
+                    .as_deref()
+                    .and_then(|d| Self::resolve_slot_folder(&slots, d))
+                    .unwrap_or_else(|| ".".to_string());
+                let sort_mode = match mode.as_deref() {
+                    Some("docs") => SortMode::DocsOnly,
+                    Some("photos") => SortMode::Photos,
+                    Some("nondocs") => SortMode::NonDocs,
+                    _ => SortMode::All,
+                };
+                let out = self.propose_extended_sort_plan(
+                    &subpath,
+                    SortPlanOptions {
+                        create_manifest: true,
+                        keep_original_names: true,
+                        stage_review_queue: false,
+                        csv_out: None,
+                    },
+                    ExtendedSortOptions {
+                        mode: sort_mode,
+                        top_level_only,
+                        protect_bundles: true,
+                        include_code_and_data: false,
+                        media: MediaSortOptions {
+                            group_events,
+                            event_gap_hours: 4,
+                            split_raw,
+                            by_camera,
+                            preserve_named_albums: true,
+                            max_year: current_utc_year(),
+                        },
+                    },
+                )?;
+                manifest = out.manifest.clone();
+                sort_outcome = Some(out);
+            }
+            ActionPlanV2::ProposeRename {
+                file_slot,
+                new_stem,
+            } => {
+                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
+                    let m = self.propose_rename_plan(&src_rel, &new_stem)?;
+                    resolved_source = Some(src_rel);
+                    manifest = Some(m);
+                } else {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingFile,
+                    };
+                }
+            }
+            ActionPlanV2::TagFiles { file_slot, tag } => {
+                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
+                    match self.propose_tag_plan(&src_rel, &tag) {
+                        Ok(m) => {
+                            resolved_source = Some(src_rel);
+                            manifest = Some(m);
+                        }
+                        Err(e) => {
+                            resolved_source = Some(src_rel);
+                            note = Some(e.to_string());
+                        }
+                    }
+                } else {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingFile,
+                    };
+                }
+            }
+            ActionPlanV2::OpenFile { file_slot } => {
+                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
+                    match self.validate_open_file(&src_rel) {
+                        Ok((norm_rel, _)) => {
+                            resolved_source = Some(norm_rel.clone());
+                            note = Some(format!("Safe open target verified: {norm_rel}"));
+                        }
+                        Err(EngineError::Ntfs(NtfsGuardError::DisallowedOpenExtension(_))) => {
+                            plan = ActionPlanV2::CannotAnswer {
+                                reason: CannotAnswerReason::UnsupportedOperation,
+                            };
+                            note = Some(format!("Blocked unsafe executable/open target: {src_rel}"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingFile,
+                    };
+                }
+            }
+            ActionPlanV2::SummarizeFile { file_slot } => {
+                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
+                    let res = self.summarize_file(&src_rel, 4)?;
+                    resolved_source = Some(src_rel);
+                    summary = Some(res);
+                } else {
+                    plan = ActionPlanV2::AskUser {
+                        reason: AbstainReason::MissingFile,
+                    };
+                }
+            }
+            ActionPlanV2::FlagDups {
+                folder_slot,
+                folder,
+            } => {
+                let subpath = folder_slot
+                    .as_deref()
+                    .and_then(|d| Self::resolve_slot_folder(&slots, d))
+                    .or(folder)
+                    .unwrap_or_else(|| ".".to_string());
+                let dup_out = self.propose_dedup_quarantine_plan(&subpath)?;
+                dedup_clusters = Some(dup_out.report.clusters.len());
+                manifest = dup_out.manifest;
+            }
+            ActionPlanV2::ProposeUndo { target } => {
+                let committed: Vec<JournalEntryView> = self
+                    .list_journal(100)?
+                    .into_iter()
+                    .filter(|e| e.status == "COMMITTED")
+                    .collect();
+                let target_low = target.trim().to_ascii_lowercase();
+                let chosen = if target_low == "last" || target_low.is_empty() {
+                    committed.first()
+                } else {
+                    committed.iter().find(|e| {
+                        e.tx_id.to_ascii_lowercase() == target_low
+                            || e.old_rel_path.to_ascii_lowercase().contains(&target_low)
+                            || e.new_rel_path.to_ascii_lowercase().contains(&target_low)
+                    })
+                };
+                if let Some(row) = chosen {
+                    undo_tx_id = Some(row.tx_id.clone());
+                    note = Some(format!(
+                        "Ready to undo tx {} ({} -> {})",
+                        row.tx_id, row.new_rel_path, row.old_rel_path
+                    ));
+                } else {
+                    note = Some("No committed transactions available to undo.".to_string());
+                }
+            }
+            ActionPlanV2::AskUser { .. } | ActionPlanV2::CannotAnswer { .. } => {}
+        }
+
+        Ok(CommandPreviewReport {
+            outcome: CommandPlanOutcome {
+                plan,
+                confidence,
+                prompt_text,
+                resolved_source,
+                manifest,
+            },
+            backend,
+            parse_ms,
+            search_response,
+            summary,
+            sort_outcome,
+            dedup_clusters,
+            undo_tx_id,
+            note,
+        })
+    }
+
+    fn propose_command_plan_rules(
+        &self,
+        command: &str,
+        slots: &CandidateSlots,
+        prompt_text: String,
+    ) -> Result<CommandPlanOutcome, EngineError> {
         let trimmed = command.trim();
         let lower = trimmed.to_lowercase();
 
@@ -1254,6 +1803,10 @@ impl SbupEngine {
                         self.journal = opened.journal;
                         self.personal_model_dir = opened.personal_model_dir;
                         self.router = opened.router;
+                        if self.brain.is_none() {
+                            self.brain_v2_dir = opened.brain_v2_dir;
+                            self.brain = opened.brain;
+                        }
                         let mut opts = self.default_refresh_options();
                         opts.use_turbo_ntfs = use_turbo_ntfs;
                         match self.refresh_index_with_options(".", &opts) {
@@ -1280,6 +1833,7 @@ impl SbupEngine {
                 Ok(out) => EngineEvent::CommandParsed {
                     plan: out.plan,
                     confidence: out.confidence,
+                    resolved_path: out.resolved_source,
                     manifest: out.manifest,
                 },
                 Err(e) => EngineEvent::Error(e.to_string()),
@@ -1292,6 +1846,7 @@ impl SbupEngine {
                             folder: Some(subpath),
                         },
                         confidence: 1.0,
+                        resolved_path: None,
                         manifest: out.manifest,
                     },
                     Err(e) => EngineEvent::Error(e.to_string()),
@@ -1354,6 +1909,10 @@ impl SbupEngine {
                         self.journal = opened.journal;
                         self.personal_model_dir = opened.personal_model_dir;
                         self.router = opened.router;
+                        if self.brain.is_none() {
+                            self.brain_v2_dir = opened.brain_v2_dir;
+                            self.brain = opened.brain;
+                        }
                     }
                 }
                 match self.train_personal_folders(None) {

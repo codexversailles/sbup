@@ -405,6 +405,11 @@ impl UndoJournalManager {
                     "invalid tag value: {tag:?}"
                 )));
             }
+            if self.list_tags(&norm_old)?.iter().any(|existing| existing == tag) {
+                return Err(JournalError::NoopOperation(format!(
+                    "file already has tag {tag:?}: {norm_old}"
+                )));
+            }
         } else if norm_old == norm_new {
             return Err(JournalError::NoopOperation(format!(
                 "source and destination are identical: {norm_old}"
@@ -612,12 +617,13 @@ impl UndoJournalManager {
                 }
                 let old_k = rel_key(&norm_old);
                 let new_k = rel_key(&norm_new);
+                let is_case_only_rename = op.op == OperationKind::Rename && old_k == new_k;
                 if !seen_sources.insert(old_k) || !seen_dests.insert(new_k) {
                     return Err(JournalError::DestinationExists(format!(
                         "duplicate source or destination in manifest: {norm_new}"
                     )));
                 }
-                if fs::symlink_metadata(&dst_abs).is_ok() {
+                if !is_case_only_rename && fs::symlink_metadata(&dst_abs).is_ok() {
                     return Err(JournalError::DestinationExists(format!(
                         "destination already exists (refusing overwrite): {norm_new}"
                     )));
@@ -674,7 +680,30 @@ impl UndoJournalManager {
                 if let Some(parent) = item.dst_abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::rename(&item.src_abs, &item.dst_abs)?;
+                let is_case_only_rename = item.op.op == OperationKind::Rename
+                    && rel_key(&item.op.old_rel_path) == rel_key(&item.op.new_rel_path);
+                if is_case_only_rename {
+                    let hop_name = format!(
+                        ".sbup_casehop_{}_{}",
+                        generate_id("ren"),
+                        item.dst_abs
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+                    );
+                    let hop_abs = item
+                        .dst_abs
+                        .parent()
+                        .unwrap_or(&self.root)
+                        .join(hop_name);
+                    fs::rename(&item.src_abs, &hop_abs)?;
+                    if let Err(e) = fs::rename(&hop_abs, &item.dst_abs) {
+                        let _ = fs::rename(&hop_abs, &item.src_abs);
+                        return Err(e.into());
+                    }
+                } else {
+                    fs::rename(&item.src_abs, &item.dst_abs)?;
+                }
                 let post = compute_journal_fingerprint(&item.dst_abs)?;
                 if post.size_bytes != item.op.size_bytes
                     || !constant_time_hex_eq(&post.sha256, &item.op.sha256_before)
@@ -738,7 +767,7 @@ impl UndoJournalManager {
             if op.op == OperationKind::Tag {
                 if let Some(ref tag) = op.tag_value {
                     tx.execute(
-                        "INSERT OR REPLACE INTO file_tags(rel_path, tag, tx_id, created_at)
+                        "INSERT OR IGNORE INTO file_tags(rel_path, tag, tx_id, created_at)
                          VALUES (?1, ?2, ?3, ?4)",
                         params![op.old_rel_path, tag, tx_id, now_iso],
                     )?;
@@ -854,7 +883,9 @@ impl UndoJournalManager {
                         "cannot undo: moved file unsafe at {new_rel}"
                     )));
                 }
-                if fs::symlink_metadata(&old_abs).is_ok() {
+                let is_case_only_undo =
+                    op == OperationKind::Rename && rel_key(&old_rel) == rel_key(&new_rel);
+                if !is_case_only_undo && fs::symlink_metadata(&old_abs).is_ok() {
                     return Err(JournalError::DestinationExists(format!(
                         "cannot undo: original location occupied at {old_rel}"
                     )));
@@ -887,7 +918,26 @@ impl UndoJournalManager {
                 if let Some(parent) = row.old_abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::rename(&row.cur_abs, &row.old_abs)?;
+                let is_case_only_undo = row.op == OperationKind::Rename
+                    && rel_key(&row.old_rel) == rel_key(&row.new_rel);
+                if is_case_only_undo {
+                    let hop_name = format!(
+                        ".sbup_casehop_{}_{}",
+                        generate_id("undo"),
+                        row.old_abs
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+                    );
+                    let hop_abs = row.old_abs.parent().unwrap_or(&self.root).join(hop_name);
+                    fs::rename(&row.cur_abs, &hop_abs)?;
+                    if let Err(e) = fs::rename(&hop_abs, &row.old_abs) {
+                        let _ = fs::rename(&hop_abs, &row.cur_abs);
+                        return Err(e.into());
+                    }
+                } else {
+                    fs::rename(&row.cur_abs, &row.old_abs)?;
+                }
                 if let Some(parent) = row.cur_abs.parent() {
                     prune_empty_ancestors(parent, &self.root);
                 }
@@ -1119,7 +1169,59 @@ mod tests {
             mgr.list_tags("Notes/draft.txt").expect("tags"),
             vec!["urgent_2025".to_string()]
         );
+        let dup_tag = mgr
+            .build_operation_from_disk(
+                OperationKind::Tag,
+                "Notes/draft.txt",
+                "Notes/draft.txt",
+                Some("urgent_2025".to_string()),
+                "dup_tag",
+                1.0,
+            )
+            .expect_err("duplicate tag must be noop");
+        assert_eq!(dup_tag.code(), "noop_operation");
+
         mgr.undo_transaction(&r_tag.tx_id).expect("undo tag");
         assert!(mgr.list_tags("Notes/draft.txt").expect("tags").is_empty());
+
+        let ren_op = mgr
+            .build_operation_from_disk(
+                OperationKind::Rename,
+                "Notes/draft.txt",
+                "Notes/final_notes.txt",
+                None,
+                "rename_file",
+                1.0,
+            )
+            .expect("rename op");
+        let m_ren = mgr
+            .save_manifest(ManifestKind::CommandRename, vec![ren_op])
+            .expect("save ren");
+        let r_ren = mgr
+            .apply_manifest(&m_ren.manifest_id, &m_ren.manifest_sha256)
+            .expect("apply ren");
+        assert!(root.join("Notes/final_notes.txt").is_file());
+        assert!(!root.join("Notes/draft.txt").exists());
+        mgr.undo_transaction(&r_ren.tx_id).expect("undo ren");
+        assert!(root.join("Notes/draft.txt").is_file());
+
+        let case_op = mgr
+            .build_operation_from_disk(
+                OperationKind::Rename,
+                "Notes/draft.txt",
+                "Notes/Draft.txt",
+                None,
+                "case_rename",
+                1.0,
+            )
+            .expect("case op");
+        let m_case = mgr
+            .save_manifest(ManifestKind::CommandRename, vec![case_op])
+            .expect("save case");
+        let r_case = mgr
+            .apply_manifest(&m_case.manifest_id, &m_case.manifest_sha256)
+            .expect("apply case");
+        mgr.undo_transaction(&r_case.tx_id).expect("undo case");
+        assert!(root.join("Notes/draft.txt").is_file());
     }
 }

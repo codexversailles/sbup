@@ -373,6 +373,10 @@ impl SharedBpeTokenizer {
         })
     }
 
+    pub fn from_embedded() -> Result<Self, BpeError> {
+        Self::from_str_contracts(crate::EMBEDDED_VOCAB_JSON, crate::EMBEDDED_MERGES_TXT)
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.vocab_size
     }
@@ -385,8 +389,68 @@ impl SharedBpeTokenizer {
         self.special
     }
 
+    pub fn is_special(&self, id: u16) -> bool {
+        id == self.special.pad
+            || id == self.special.bos
+            || id == self.special.eos
+            || id == self.special.sep
+            || id == self.special.doc
+            || id == self.special.query
+            || id == self.special.json
+            || id == self.special.unk
+    }
+
     pub fn token_bytes(&self, id: u16) -> Option<&[u8]> {
         self.id_to_bytes.get(usize::from(id)).map(Vec::as_slice)
+    }
+
+    pub fn build_lstrip_token_map(&self) -> Vec<u16> {
+        let mut bytes_to_id: HashMap<&[u8], u16> = HashMap::with_capacity(self.num_regular_tokens);
+        for tid in 0..self.num_regular_tokens {
+            let b = self.id_to_bytes[tid].as_slice();
+            if !b.is_empty() {
+                bytes_to_id.entry(b).or_insert(tid as u16);
+            }
+        }
+        let mut mapping: Vec<u16> = (0..self.vocab_size).map(|i| i as u16).collect();
+        for tid in 0..self.num_regular_tokens {
+            let b = self.id_to_bytes[tid].as_slice();
+            if b.len() > 1 && b[0] == b' ' {
+                if let Some(&exact) = bytes_to_id.get(&b[1..]) {
+                    mapping[tid] = exact;
+                }
+            }
+        }
+        mapping
+    }
+
+    pub fn build_match_bucket_map(&self) -> Vec<i32> {
+        let mut buckets: HashMap<Vec<u8>, i32> = HashMap::new();
+        let mut mapping = vec![-1i32; self.vocab_size];
+        for tid in 0..self.num_regular_tokens {
+            if self.is_special(tid as u16) {
+                continue;
+            }
+            let b = self.id_to_bytes[tid].as_slice();
+            if b.is_empty() {
+                continue;
+            }
+            let stripped = if b[0] == b' ' { &b[1..] } else { b };
+            if stripped.len() < 2 {
+                continue;
+            }
+            let has_alnum = stripped
+                .iter()
+                .any(|&c| c.is_ascii_alphanumeric() || c >= 0x80);
+            if !has_alnum {
+                continue;
+            }
+            let key: Vec<u8> = stripped.iter().map(|&c| c.to_ascii_lowercase()).collect();
+            let next_id = buckets.len() as i32;
+            let bid = *buckets.entry(key).or_insert(next_id);
+            mapping[tid] = bid;
+        }
+        mapping
     }
 
     pub fn encode_chunk(&self, chunk: &str) -> Vec<u16> {
@@ -439,6 +503,21 @@ impl SharedBpeTokenizer {
     pub fn decode(&self, ids: &[u16]) -> Result<String, BpeError> {
         let mut raw = Vec::new();
         for &id in ids {
+            let bytes = self
+                .id_to_bytes
+                .get(usize::from(id))
+                .ok_or(BpeError::UnknownToken(id))?;
+            raw.extend_from_slice(bytes);
+        }
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    pub fn decode_skip_special(&self, ids: &[u16]) -> Result<String, BpeError> {
+        let mut raw = Vec::new();
+        for &id in ids {
+            if self.is_special(id) {
+                continue;
+            }
             let bytes = self
                 .id_to_bytes
                 .get(usize::from(id))

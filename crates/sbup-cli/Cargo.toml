@@ -10,3 +10,4 @@ sbup-contracts = { path = "../sbup-contracts" }
 sbup-engine = { path = "../sbup-engine" }
 sbup-index = { path = "../sbup-index" }
 sbup-router = { path = "../sbup-router" }
+serde_json.workspace = true

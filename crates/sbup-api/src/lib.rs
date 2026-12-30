@@ -102,7 +102,13 @@ pub enum EngineCommand {
 pub enum EngineEvent {
     ScanProgress { files_seen: usize, mode: String, elapsed_ms: f64 },
     SearchResults { query: String, hits: Vec<SearchHitView>, elapsed_ms: f64 },
-    CommandParsed { plan: ActionPlanV2, confidence: f32, manifest: Option<DryRunManifestV2> },
+    CommandParsed {
+        plan: ActionPlanV2,
+        confidence: f32,
+        #[serde(default)]
+        resolved_path: Option<String>,
+        manifest: Option<DryRunManifestV2>,
+    },
     SortPreview { decisions: Vec<RoutePlanV2>, manifest: Option<DryRunManifestV2> },
     FileSummary { rel_path: String, sentences: Vec<String> },
     ManifestApplied { tx_id: String, op_count: usize, elapsed_ms: f64 },

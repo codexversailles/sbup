@@ -15,6 +15,8 @@ pub enum SchemaError {
     InvalidConfidence(f32),
     #[error("invalid sha256 hex: {0}")]
     InvalidHash(String),
+    #[error("invalid action argument: {0}")]
+    InvalidArgument(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -250,39 +252,76 @@ pub enum CannotAnswerReason {
     UnsupportedOperation,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_valid_ext_filter(ext: &str) -> bool {
+    (1..=8).contains(&ext.len())
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+fn is_valid_tag_value(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    (1..=40).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+fn is_valid_sort_mode(mode: &str) -> bool {
+    matches!(mode, "docs" | "photos" | "nondocs" | "all")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
+#[serde(tag = "tool", content = "args", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionPlanV2 {
     SearchFiles {
         query: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         query_span: Option<[u8; 2]>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         date_from: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         date_to: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ext: Option<String>,
     },
     ProposeMove {
         file_slot: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         folder_slot: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         new_folder: Option<String>,
     },
     FindAndMove {
         query: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         date_from: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         date_to: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ext: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         folder_slot: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         new_folder: Option<String>,
+    },
+    ProposeSort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_slot: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        group_events: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        top_level_only: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        split_raw: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        by_camera: bool,
     },
     ProposeRename {
         file_slot: String,
@@ -302,9 +341,9 @@ pub enum ActionPlanV2 {
         target: String,
     },
     FlagDups {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         folder_slot: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
     },
     AskUser {
@@ -319,10 +358,16 @@ impl ActionPlanV2 {
     pub fn validate(&self, max_year: i32) -> Result<(), SchemaError> {
         match self {
             Self::SearchFiles {
+                query,
                 date_from,
                 date_to,
+                ext,
                 ..
             } => {
+                let q = query.trim();
+                if q.is_empty() || q.len() > 120 {
+                    return Err(SchemaError::InvalidArgument("invalid query length".to_string()));
+                }
                 if let Some(d) = date_from {
                     if !is_valid_iso_date(d, max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
@@ -331,6 +376,16 @@ impl ActionPlanV2 {
                 if let Some(d) = date_to {
                     if !is_valid_iso_date(d, max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
+                    }
+                }
+                if let (Some(a), Some(b)) = (date_from, date_to) {
+                    if a > b {
+                        return Err(SchemaError::InvalidIsoDate(format!("{a}..{b}")));
+                    }
+                }
+                if let Some(e) = ext {
+                    if !is_valid_ext_filter(e) {
+                        return Err(SchemaError::InvalidArgument(format!("invalid ext: {e}")));
                     }
                 }
             }
@@ -347,17 +402,28 @@ impl ActionPlanV2 {
                         return Err(SchemaError::InvalidSlot(d.clone()));
                     }
                 }
-                if folder_slot.is_none() && new_folder.as_deref().unwrap_or("").trim().is_empty() {
+                let has_new = new_folder.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if folder_slot.is_none() && !has_new {
                     return Err(SchemaError::MissingDestination);
+                }
+                if folder_slot.is_some() && has_new {
+                    return Err(SchemaError::InvalidArgument(
+                        "folder_slot and new_folder are mutually exclusive".to_string(),
+                    ));
                 }
             }
             Self::FindAndMove {
+                query,
                 date_from,
                 date_to,
+                ext,
                 folder_slot,
                 new_folder,
-                ..
             } => {
+                let q = query.trim();
+                if q.is_empty() || q.len() > 120 {
+                    return Err(SchemaError::InvalidArgument("invalid query length".to_string()));
+                }
                 if let Some(d) = date_from {
                     if !is_valid_iso_date(d, max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
@@ -368,19 +434,74 @@ impl ActionPlanV2 {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
                     }
                 }
+                if let (Some(a), Some(b)) = (date_from, date_to) {
+                    if a > b {
+                        return Err(SchemaError::InvalidIsoDate(format!("{a}..{b}")));
+                    }
+                }
+                if let Some(e) = ext {
+                    if !is_valid_ext_filter(e) {
+                        return Err(SchemaError::InvalidArgument(format!("invalid ext: {e}")));
+                    }
+                }
                 if let Some(d) = folder_slot {
                     if !is_valid_folder_slot(d) {
                         return Err(SchemaError::InvalidSlot(d.clone()));
                     }
                 }
-                if folder_slot.is_none() && new_folder.as_deref().unwrap_or("").trim().is_empty() {
+                let has_new = new_folder.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if folder_slot.is_none() && !has_new {
                     return Err(SchemaError::MissingDestination);
                 }
+                if folder_slot.is_some() && has_new {
+                    return Err(SchemaError::InvalidArgument(
+                        "folder_slot and new_folder are mutually exclusive".to_string(),
+                    ));
+                }
             }
-            Self::ProposeRename { file_slot, .. }
-            | Self::TagFiles { file_slot, .. }
-            | Self::OpenFile { file_slot }
-            | Self::SummarizeFile { file_slot } => {
+            Self::ProposeSort {
+                mode,
+                folder_slot,
+                ..
+            } => {
+                if let Some(m) = mode {
+                    if !is_valid_sort_mode(m) {
+                        return Err(SchemaError::InvalidArgument(format!("invalid sort mode: {m}")));
+                    }
+                }
+                if let Some(d) = folder_slot {
+                    if !is_valid_folder_slot(d) {
+                        return Err(SchemaError::InvalidSlot(d.clone()));
+                    }
+                }
+            }
+            Self::ProposeRename {
+                file_slot,
+                new_stem,
+            } => {
+                if !is_valid_file_slot(file_slot) {
+                    return Err(SchemaError::InvalidSlot(file_slot.clone()));
+                }
+                let s = new_stem.trim();
+                if s.is_empty()
+                    || s.len() > 120
+                    || s.contains('/')
+                    || s.contains('\\')
+                    || s.contains(':')
+                    || s.contains("..")
+                {
+                    return Err(SchemaError::InvalidArgument(format!("invalid new_stem: {new_stem}")));
+                }
+            }
+            Self::TagFiles { file_slot, tag } => {
+                if !is_valid_file_slot(file_slot) {
+                    return Err(SchemaError::InvalidSlot(file_slot.clone()));
+                }
+                if !is_valid_tag_value(tag) {
+                    return Err(SchemaError::InvalidArgument(format!("invalid tag: {tag}")));
+                }
+            }
+            Self::OpenFile { file_slot } | Self::SummarizeFile { file_slot } => {
                 if !is_valid_file_slot(file_slot) {
                     return Err(SchemaError::InvalidSlot(file_slot.clone()));
                 }
@@ -392,7 +513,13 @@ impl ActionPlanV2 {
                     }
                 }
             }
-            Self::ProposeUndo { .. } | Self::AskUser { .. } | Self::CannotAnswer { .. } => {}
+            Self::ProposeUndo { target } => {
+                let t = target.trim();
+                if t.is_empty() || t.len() > 120 {
+                    return Err(SchemaError::InvalidArgument("invalid undo target".to_string()));
+                }
+            }
+            Self::AskUser { .. } | Self::CannotAnswer { .. } => {}
         }
         Ok(())
     }
