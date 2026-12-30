@@ -51,6 +51,20 @@ const GENERIC_ALBUM_NAMES: &[&str] = &[
     "card_dump",
     "import",
     "imports",
+    "deleted",
+    "trash",
+    "recycle",
+    "recycled",
+    "bin",
+    "misc",
+    "backup",
+    "backups",
+    "old",
+    "converted",
+    "output",
+    "outputs",
+    "raws",
+    "originals_backup",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +131,19 @@ fn entry_as_u32(v: &EntryValue) -> Option<u32> {
     }
 }
 
+pub fn is_bogus_media_date(iso: &str, date_source: &str) -> bool {
+    if matches!(
+        iso,
+        "1970-01-01" | "1980-01-01" | "2000-01-01" | "2002-12-08"
+    ) {
+        return true;
+    }
+    if iso < "1985-01-01" {
+        return true;
+    }
+    date_source == "file_mtime" && iso < "1990-01-01"
+}
+
 fn entry_as_timestamp_and_iso(v: &EntryValue, max_year: i32) -> Option<(i64, String)> {
     let (epoch, iso, year) = match v {
         EntryValue::DateTime(dt) => (
@@ -132,7 +159,7 @@ fn entry_as_timestamp_and_iso(v: &EntryValue, max_year: i32) -> Option<(i64, Str
         EntryValue::Text(s) => parse_exif_text_datetime(s)?,
         _ => return None,
     };
-    if year < 1980 || year > max_year + 1 {
+    if year < 1985 || year > max_year + 1 || is_bogus_media_date(&iso, "exif") {
         return None;
     }
     Some((epoch, iso))
@@ -283,6 +310,7 @@ pub fn human_album_label_for_parent(parent_rel: &str) -> Option<String> {
         || lower.starts_with("onedrive_")
         || lower.starts_with("icloud")
         || lower.starts_with("whatsapp")
+        || lower.starts_with("new folder (")
         || (last_seg.len() == 8 && last_seg[..3].chars().all(|c| c.is_ascii_digit()))
     {
         return None;
@@ -404,7 +432,27 @@ fn is_common_screen_resolution(w: u32, h: u32) -> bool {
     )
 }
 
-fn classify_media_kind(
+fn has_timestamp_or_screen_png_cue(file_name: &str) -> bool {
+    if file_name.contains("screen")
+        || file_name.starts_with("image")
+        || file_name.starts_with("clipboard")
+    {
+        return true;
+    }
+    let bytes = file_name.as_bytes();
+    let starts_iso_date = bytes.len() >= 10
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && matches!(bytes[4], b'-' | b'_')
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && matches!(bytes[7], b'-' | b'_')
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit());
+    let starts_compact_date = bytes.len() >= 9
+        && bytes[0..8].iter().all(|b| b.is_ascii_digit())
+        && matches!(bytes[8], b'_' | b'-' | b' ');
+    starts_iso_date || starts_compact_date
+}
+
+pub fn classify_media_kind(
     rel_path: &str,
     ext: &str,
     make: &str,
@@ -421,6 +469,10 @@ fn classify_media_kind(
         .and_then(|s| s.to_str())
         .unwrap_or(rel_path)
         .to_ascii_lowercase();
+    let parent_last = rel_path
+        .rsplit_once('/')
+        .map(|(p, _)| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
+        .unwrap_or_default();
 
     if is_event_video_ext(ext) {
         let movie_release_noise = file_name.contains("1080p")
@@ -450,12 +502,25 @@ fn classify_media_kind(
     }
 
     let screenshot_named = file_name.starts_with("screenshot")
-        || file_name.contains("screenshot_")
+        || file_name.contains("screenshot")
         || file_name.contains("screen shot")
+        || file_name.contains("screen_shot")
         || file_name.starts_with("snip")
-        || file_name.starts_with("capture");
+        || file_name.starts_with("capture")
+        || file_name.starts_with("vlcsnap")
+        || file_name.starts_with("bandicam")
+        || file_name.starts_with("greenshot")
+        || file_name.starts_with("sharex")
+        || file_name.starts_with("lightshot")
+        || file_name.starts_with("ss_")
+        || file_name.starts_with("ss-")
+        || matches!(parent_last.as_str(), "screenshots" | "captures");
     if screenshot_named
-        || (ext == "png" && make.is_empty() && model.is_empty() && is_common_screen_resolution(width, height))
+        || (ext == "png"
+            && make.is_empty()
+            && model.is_empty()
+            && is_common_screen_resolution(width, height)
+            && has_timestamp_or_screen_png_cue(&file_name))
     {
         return "screenshot".to_string();
     }
@@ -577,9 +642,12 @@ impl MediaHeaderReader {
             let secs = mtime_ns / 1_000_000_000;
             let days = secs.div_euclid(86_400);
             let (y, m, d) = civil_from_days(days);
-            if (1980..=max_year + 1).contains(&y) {
-                embedded_dt = Some((secs, format!("{y:04}-{m:02}-{d:02}")));
-                date_source = "file_mtime".to_string();
+            if (1990..=max_year + 1).contains(&y) {
+                let iso = format!("{y:04}-{m:02}-{d:02}");
+                if !is_bogus_media_date(&iso, "file_mtime") {
+                    embedded_dt = Some((secs, iso));
+                    date_source = "file_mtime".to_string();
+                }
             }
         }
 

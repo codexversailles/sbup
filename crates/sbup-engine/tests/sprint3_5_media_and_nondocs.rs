@@ -93,8 +93,11 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
 
     fs::create_dir_all(root.join("SD_Dump")).expect("sd");
     fs::create_dir_all(root.join("Evening Gala")).expect("album");
+    fs::create_dir_all(root.join("Deleted")).expect("del");
     fs::create_dir_all(root.join("My_Rust_Project/src")).expect("repo");
     fs::create_dir_all(root.join("PortableApp")).expect("app");
+    fs::create_dir_all(root.join("MC_Pack/resourcepacks")).expect("mc");
+    fs::create_dir_all(root.join("WorkshopMod")).expect("wmod");
     fs::create_dir_all(root.join("Photos/2025/2025-10-18_Event_01")).expect("dest");
 
     fs::write(
@@ -105,10 +108,12 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
 
     let morning_jpg = build_exif_jpeg_bytes("Sony", "ILCE-7M4", "2025:10:18 09:15:00");
     let night_jpg = build_exif_jpeg_bytes("Sony", "ILCE-7M4", "2025:10:18 19:45:00");
+    let bad_clock_jpg = build_exif_jpeg_bytes("Canon", "EOS", "2000:01:01 00:00:00");
     fs::write(root.join("SD_Dump/DSC0001.jpg"), &morning_jpg).expect("m_jpg");
     fs::write(root.join("SD_Dump/DSC0001.arw"), &morning_jpg).expect("m_arw");
     fs::write(root.join("SD_Dump/DSC0001.xmp"), b"<x:xmpmeta/>").expect("m_xmp");
     fs::write(root.join("SD_Dump/DSC0002.jpg"), &night_jpg).expect("n_jpg");
+    fs::write(root.join("Deleted/IMG_20250901_110000.jpg"), &bad_clock_jpg).expect("bad_clk");
 
     fs::write(root.join("Evening Gala/shot_a.jpg"), &night_jpg).expect("album_shot");
 
@@ -117,6 +122,16 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
         build_png_header_bytes(1920, 1080),
     )
     .expect("screen");
+    fs::write(
+        root.join("story-card-2026.png"),
+        build_png_header_bytes(1080, 1920),
+    )
+    .expect("story_graphic");
+    fs::write(
+        root.join("63.png"),
+        build_png_header_bytes(1920, 1080),
+    )
+    .expect("slide_png");
     fs::write(
         root.join("9f3a1c7b.png"),
         build_png_header_bytes(512, 512),
@@ -146,6 +161,14 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
         "Software license that must stay inside PortableApp.",
     )
     .expect("lic");
+    fs::write(
+        root.join("MC_Pack/resourcepacks/shader_bundle.zip"),
+        b"PK\x03\x04pack",
+    )
+    .expect("mc_zip");
+    fs::write(root.join("WorkshopMod/PreviewImage.png"), build_png_header_bytes(512, 512))
+        .expect("wmod_png");
+    fs::write(root.join("WorkshopMod/mod_core.dll"), b"MZdll").expect("wmod_dll");
 
     let eng =
         SbupEngine::open(root, IndexLocation::InsideRoot, UiPrefs::default(), None).expect("open");
@@ -175,12 +198,14 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
         )
         .expect("extended sort");
 
-    assert_eq!(out.protected_bundle_count, 2);
+    assert_eq!(out.protected_bundle_count, 4);
     assert!(
         !out.rows
             .iter()
             .any(|r| r.old_path.starts_with("My_Rust_Project/")
-                || r.old_path.starts_with("PortableApp/"))
+                || r.old_path.starts_with("PortableApp/")
+                || r.old_path.starts_with("MC_Pack/")
+                || r.old_path.starts_with("WorkshopMod/"))
     );
 
     let find_row = |p: &str| {
@@ -209,9 +234,21 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
         "Photos/2025/2025-10-18 - Evening Gala"
     );
 
+    let r_bad_clk = find_row("Deleted/IMG_20250901_110000.jpg");
+    assert_eq!(r_bad_clk.plan.target_folder, "Photos/2025/2025-09-01_Event_01");
+
     let r_scr = find_row("2025-10-18_screen.png");
     assert_eq!(r_scr.plan.base_category, BaseCategory::Screenshots);
     assert_eq!(r_scr.plan.target_folder, "Screenshots/2025/2025-10");
+
+    assert_eq!(
+        find_row("story-card-2026.png").plan.base_category,
+        BaseCategory::SavedImages
+    );
+    assert_eq!(
+        find_row("63.png").plan.base_category,
+        BaseCategory::SavedImages
+    );
 
     let r_saved = find_row("9f3a1c7b.png");
     assert_eq!(r_saved.plan.base_category, BaseCategory::SavedImages);

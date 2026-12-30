@@ -14,9 +14,9 @@ use sbup_api::{ApiError, DocumentExtractor};
 use thiserror::Error;
 
 pub use media_meta::{
-    MediaHeaderMeta, MediaHeaderReader, human_album_label_for_parent, is_event_video_ext,
-    is_media_lane_candidate_ext, is_photo_or_raw_ext, is_raw_photo_ext, is_sidecar_ext,
-    parse_filename_timestamp,
+    MediaHeaderMeta, MediaHeaderReader, classify_media_kind, human_album_label_for_parent,
+    is_bogus_media_date, is_event_video_ext, is_media_lane_candidate_ext, is_photo_or_raw_ext,
+    is_raw_photo_ext, is_sidecar_ext, parse_filename_timestamp,
 };
 pub use ocr_winrt::{WinRtOcrProvider, is_ocr_image_extension, merge_ocr_pages};
 pub use office::{

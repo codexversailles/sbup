@@ -16,9 +16,9 @@ use sbup_contracts::{
 };
 use sbup_extract::{
     MediaHeaderMeta, MediaHeaderReader, WinRtOcrProvider, build_extracted_document_from_text,
-    chunk_document, extract_document, is_extractable_extension, is_ocr_candidate_extension,
-    is_ocr_image_extension, is_photo_or_raw_ext, merge_ocr_pages, needs_ocr_fallback,
-    normalize_ext, summarize_text,
+    chunk_document, classify_media_kind, extract_document, is_bogus_media_date,
+    is_extractable_extension, is_ocr_candidate_extension, is_ocr_image_extension,
+    merge_ocr_pages, needs_ocr_fallback, normalize_ext, summarize_text,
 };
 use sbup_ntfs::{
     ExclusionPolicy, FolderRollup, INTERNAL_STATE_DIR, MftUsnScanner, NtfsGuardError,
@@ -1766,10 +1766,25 @@ impl IndexStore {
                 .map(|(p, _)| photo_album_dirs.contains(&p.to_ascii_lowercase()))
                 .unwrap_or(false);
             if let Some(hit) = cached_map.get(&e.rel_path) {
-                if hit.size_bytes == e.size_bytes && hit.mtime_ns == e.mtime_ns {
+                let stale_date = hit
+                    .iso_date
+                    .as_deref()
+                    .map(|iso| is_bogus_media_date(iso, &hit.date_source))
+                    .unwrap_or(false);
+                if hit.size_bytes == e.size_bytes && hit.mtime_ns == e.mtime_ns && !stale_date {
                     let mut cloned = hit.clone();
-                    if in_album && cloned.media_kind == "saved_image" && is_photo_or_raw_ext(&cloned.ext) {
-                        cloned.media_kind = "camera_photo".to_string();
+                    let updated_kind = classify_media_kind(
+                        &cloned.rel_path,
+                        &cloned.ext,
+                        &cloned.camera_make,
+                        &cloned.camera_model,
+                        cloned.width,
+                        cloned.height,
+                        in_album,
+                    );
+                    if updated_kind != cloned.media_kind {
+                        cloned.media_kind = updated_kind;
+                        fresh.push(cloned.clone());
                     }
                     out.push(cloned);
                     continue;

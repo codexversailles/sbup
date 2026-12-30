@@ -16,7 +16,7 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
 | **Sprint 1** | Windows path firewall, hash-locked dry-run plans, one-click undo journal, fast hybrid document search, smart duplicate finder, CLI runner, 16-attack red-team suite | **Done** (`23 / 23` Rust tests, `0` warnings, `16 / 16` attacks blocked) |
 | **Sprint 2** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.26%` plain-text 8-type / `96.02%` confident auto-route / `95.71%` modern plain-text) |
 | **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin 4-thread Win32 default + optional read-only `$MFT`/USN helper + smart auto-exclusions), hardened Office/PDF extractors, Windows built-in OCR with 2D `(x, y)` boxes & `BLAKE3` cache, zero-AI 3-to-5 sentence extractive summaries | **Done** (`39 / 39` Rust tests, `0` warnings, `58,751` files mapped in `0.998 s`, `0 MB` added OCR weights) |
-| **Sprint 3.5** | Zero-body non-document auto-categorizer, atomic app/game/repo bundle protection (`--top-level-only`), header-only photographer & event EXIF date sorter (`nom-exif`, RAW+JPEG+`.xmp` lockstep pairing, SQLite header cache), and `192 KB` seek-sampled journal fingerprinting for `>32 MB` files | **Done** (`41 / 41` Rust tests, `0` warnings, `1,562` real EXIF photos clustered in `2.63 s` warm / `75.3 MB` RAM, `23` bundles protected) |
+| **Sprint 3.5** | Zero-body non-document auto-categorizer, atomic app/game/mod/repo bundle protection (`--top-level-only`), header-only photographer & event EXIF date sorter (`nom-exif`, RAW+JPEG+`.xmp` lockstep pairing, SQLite header cache), and `192 KB` seek-sampled journal fingerprinting for `>32 MB` files | **Done** (`41 / 41` Rust tests, `0` warnings, `1,467` real EXIF photos clustered in `2.63 s` warm / `75.3 MB` RAM, `31` bundles / `25,316` internal files protected) |
 | **Sprint 4** | Pure-Rust command model (`~4.2M` INT8 Slot-ID decoder for English, Bisaya, Tagalog, and Taglish + 2-step find-and-move) | Next |
 | **Sprint 5** | Pure-Rust desktop window UI (`iced` / `eframe` over `sbup-api`, `<600 MB` RAM target) | Planned |
 | **Sprint 6** | Expanded 24+ attack red-team suite, polish, and portable Windows `.exe` release | Planned |
@@ -48,9 +48,9 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
 - **Large messy mixed-folder stress test (`51,879` real files / `69.06 GB`, read-only `--app-data-db`):**
   - `drive-map` (no-admin 4-thread Win32): `989.0 ms` (`57.3 MB` peak RAM)
   - Cold `scan` + `86` OCR pages: `58.86 s` (`429.1 MB` peak RAM, `61.8 MB` SQLite DB); warm re-scan `2.21 s` (`75.8 MB` peak RAM)
-  - `sort --mode photos --group-events --keep-names` (`1,562` EXIF photos/media): `9.34 s` cold (`74.4 MB` peak RAM) / `2.63 s` warm (`75.3 MB` peak RAM), `23` app/project bundles (`23,854` internal files) kept intact
-  - `sort --mode all --top-level-only --keep-names`: `3.65 s` (`98.2 MB` peak RAM, `147` loose top-level files checked)
-  - `sort --mode all --group-events --keep-names`: `5.09 s` (`98.7 MB` peak RAM, `2,792` files checked, `23` bundles / `23,854` internal files kept intact)
+  - `sort --mode photos --group-events --keep-names`: `1,467` loose EXIF photos/media clustered (`9.34 s` cold / `74.4 MB` peak RAM, `2.63 s` warm / `75.3 MB` peak RAM), `31` app/project/mod bundles (`25,316` internal files) kept intact
+  - `sort --mode all --top-level-only --keep-names`: `3.65 s` (`98.2 MB` peak RAM, `147` loose top-level files checked, `30/30` non-docs and `67/68` top-level images accurate)
+  - `sort --mode all --group-events --keep-names`: `5.09 s` (`98.7 MB` peak RAM, `2,073` loose files checked, `31` bundles / `25,316` internal files kept intact)
 - **WizTree-style Tier-1 drive scan (real mixed folder, `58,751` files / `42.12 GB`, no-admin Win32):**
   - Warm Tier-1 scan: `998.27 ms` (`0.998 s`; cold `3.75 s`)
   - Auto-excluded before text indexing: `32,103` files (`9.96 GB` of video, audio, game/mod, and dev cache trees skipped)
