@@ -125,6 +125,38 @@ impl HybridDocumentRouter {
         boxes: Option<&[[f32; 4]]>,
     ) -> Result<SortPreviewRow, RouterError> {
         let t0 = Instant::now();
+        let personal_pred =
+            self.personal
+                .predict(old_path, content_hash, text, paragraphs, boxes);
+
+        if let Some(ref p_pred) = personal_pred {
+            if p_pred.from_exact_feedback {
+                let plan = build_route_plan(RoutePlanInput {
+                    old_path,
+                    text,
+                    paragraphs,
+                    boxes,
+                    base_category: BaseCategory::PersonalFolder,
+                    fine_category: None,
+                    personal_folder: Some(p_pred.folder.clone()),
+                    confidence: p_pred.confidence,
+                    route_source: RouteSource::PersonalTrainer,
+                    confidence_threshold: self.config.confidence_threshold,
+                    min_alpha_chars: self.config.min_alpha_chars,
+                    max_year: self.config.max_year,
+                    keep_original_names: self.config.keep_original_names,
+                    allow_empty_text: true,
+                })?;
+                let proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
+                return Ok(SortPreviewRow {
+                    old_path: old_path.to_string(),
+                    proposed_path,
+                    plan,
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+
         let (ok_text, _) = has_sufficient_text(text, self.config.min_alpha_chars);
         if !ok_text {
             let plan = build_route_plan(RoutePlanInput {
@@ -141,6 +173,7 @@ impl HybridDocumentRouter {
                 min_alpha_chars: self.config.min_alpha_chars,
                 max_year: self.config.max_year,
                 keep_original_names: self.config.keep_original_names,
+                allow_empty_text: false,
             })?;
             let proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
             return Ok(SortPreviewRow {
@@ -151,11 +184,8 @@ impl HybridDocumentRouter {
             });
         }
 
-        if let Some(p_pred) =
-            self.personal
-                .predict(old_path, content_hash, text, paragraphs, boxes)
-        {
-            if p_pred.from_exact_feedback || p_pred.confidence >= self.config.confidence_threshold {
+        if let Some(p_pred) = personal_pred {
+            if p_pred.confidence >= self.config.confidence_threshold {
                 let plan = build_route_plan(RoutePlanInput {
                     old_path,
                     text,
@@ -170,6 +200,7 @@ impl HybridDocumentRouter {
                     min_alpha_chars: self.config.min_alpha_chars,
                     max_year: self.config.max_year,
                     keep_original_names: self.config.keep_original_names,
+                    allow_empty_text: false,
                 })?;
                 let proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
                 return Ok(SortPreviewRow {
@@ -209,6 +240,7 @@ impl HybridDocumentRouter {
             min_alpha_chars: self.config.min_alpha_chars,
             max_year: self.config.max_year,
             keep_original_names: self.config.keep_original_names,
+            allow_empty_text: false,
         })?;
         let proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
         Ok(SortPreviewRow {
@@ -321,6 +353,7 @@ mod tests {
             min_alpha_chars: 40,
             max_year: 2026,
             keep_original_names: false,
+            allow_empty_text: false,
         })
         .unwrap();
         assert!(plan.suggested_filename.ends_with(".docx"));

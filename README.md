@@ -2,11 +2,11 @@
 
 I am building **Sbup**, a standalone offline Windows file organizer written in pure Rust.
 
-I wanted an app that can search inside my messy folders, catch duplicate files without merging separate invoices, and move documents around safely without ever handing delete permissions to an AI or uploading my personal files to a cloud API. Every small model in the stack is trained from scratch by me on public text data (zero downloaded third-party neural weights). When scanned-image reading lands in Sprint 3, it will call Windows' built-in offline OCR (`Windows.Media.Ocr`, `0 MB` added to the app).
+I wanted an app that can search inside my messy folders, catch duplicate files without merging separate invoices, and move documents around safely without ever handing delete permissions to an AI or uploading my personal files to a cloud API. Every small model in the stack is trained from scratch by me on public text data (zero downloaded third-party neural weights). For scanned PDFs, images, and photo-pasted Office docs, Sbup calls Windows 11's built-in offline OS services (`Windows.Media.Ocr` and `Windows.Data.Pdf`, `0 MB` bundled weights).
 
-No chatbot, no cloud subscription, no permanent delete button, and built to stay under `200 MB` of RAM on a regular 4-core laptop with no GPU.
+No chatbot, no cloud subscription, no permanent delete button, and built to stay under `600 MB` of RAM on a regular 4-core laptop with no GPU.
 
-## Where Sbup Is Right Now (Sprint 2 Complete)
+## Where Sbup Is Right Now (Sprint 3 Complete)
 
 I am building Sbup in 7 Agile sprints so every piece gets tested on real folders before adding the next layer.
 
@@ -14,15 +14,18 @@ I am building Sbup in 7 Agile sprints so every piece gets tested on real folders
 | :--- | :--- | :--- |
 | **Sprint 0** | Failure audit, v2 file/action contracts, 10-crate Rust workspace, pure-Rust 4,096-vocab tokenizer & text cleaner | **Done** (`100%` parity with Python golden vectors) |
 | **Sprint 1** | Windows path firewall, hash-locked dry-run plans, one-click undo journal, fast hybrid document search, smart duplicate finder, CLI runner, 16-attack red-team suite | **Done** (`23 / 23` Rust tests, `0` warnings, `16 / 16` attacks blocked) |
-| **Sprint 2** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.8%` 8-type / `96.3%` confident auto-route / `96.3%` modern digital) |
-| **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin default + optional read-only helper), full Office/PDF extractors, Windows built-in OCR, 3-line extractive file summary | Next |
-| **Sprint 4** | Pure-Rust command model (`~4.2M` INT8 Slot-ID decoder for English, Bisaya, Tagalog, and Taglish + 2-step find-and-move) | Planned |
-| **Sprint 5** | Pure-Rust desktop window UI (`iced` / `eframe` over `sbup-api`, `<200 MB` RAM target) | Planned |
+| **Sprint 2** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.26%` plain-text 8-type / `96.02%` confident auto-route / `95.71%` modern plain-text) |
+| **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin 4-thread Win32 default + optional read-only `$MFT`/USN helper + smart auto-exclusions), hardened Office/PDF extractors, Windows built-in OCR with 2D `(x, y)` boxes & `BLAKE3` cache, zero-AI 3-to-5 sentence extractive summaries | **Done** (`38 / 38` Rust tests, `0` warnings, `58,751` files mapped in `0.998 s`, `0 MB` added OCR weights) |
+| **Sprint 4** | Pure-Rust command model (`~4.2M` INT8 Slot-ID decoder for English, Bisaya, Tagalog, and Taglish + 2-step find-and-move) | Next |
+| **Sprint 5** | Pure-Rust desktop window UI (`iced` / `eframe` over `sbup-api`, `<600 MB` RAM target) | Planned |
 | **Sprint 6** | Expanded 24+ attack red-team suite, polish, and portable Windows `.exe` release | Planned |
 
 ## What Works Today
 
-- **Searches inside files fast:** Reads plain text, Markdown, CSV, Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`), and selectable-text PDFs. Skips unchanged files on later scans and combines keyword search (`FTS5`) with compact vector search (`sqlite-vec` `int8`) using weighted reciprocal rank fusion.
+- **WizTree-style fast drive mapping (`drive-map`) & smart auto-exclusions:** Scans `58,000+` mixed files in under 1 second in default no-admin mode (4-thread native Win32 `FindFirstFileExW`) and automatically excludes OS directories, developer caches (`.git`, `node_modules`, `target`, `.venv`), and game/mod/video/audio trees so text indexing never wastes CPU on non-documents. Also includes an optional standalone read-only elevated `$MFT`/USN helper (`sbup-mft-helper.exe`) locked behind a per-user Windows SDDL Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`) with automatic fallback to no-admin mode.
+- **Reads text inside Office docs, PDFs, images, and scans (`scan`, `ocr`):** Hardened native extractors read plain text, Markdown, CSV, Word (`.docx` headers, tables, footnotes, and embedded images), Excel (`.xlsx` sheet names, shared strings, inline strings, and numbers), PowerPoint (`.pptx` numerically ordered slides and speaker notes), and PDFs (including `/ToUnicode` CMap decoding). For scanned PDFs, photos, and photo-pasted Office docs, Sbup uses Windows 11's built-in offline `Windows.Data.Pdf` and `Windows.Media.Ocr` (`0 MB` added weights), caches results permanently in SQLite by `BLAKE3` hash, and passes real 2D `(x, y)` word bounding boxes straight into the document sorter.
+- **Zero-AI 3-to-5 sentence file summaries (`summarize`):** Pulls the top verbatim key sentences out of any document using TF-IDF, heading overlap, fact-anchor density, and MMR redundancy filtering (zero hallucinated words, cached in SQLite in `<2 ms`).
+- **Searches inside files fast (`search`):** Skips unchanged files on later scans and combines keyword search (`FTS5`) with compact vector search (`sqlite-vec` `int8`) using weighted reciprocal rank fusion.
 - **Catches real duplicates without touching separate invoices:** Exact byte matches plus near-duplicate and forwarded-wrapper checks, paired with fact-anchor verification (numbers and proper nouns) so two different vendor invoices using the same company template never get merged.
 - **Three-step safety lock (zero permanent delete):**
   1. Read commands only scan and search.
@@ -35,8 +38,16 @@ I am building Sbup in 7 Agile sprints so every piece gets tested on real folders
 
 ## Verified Numbers (Intel i5-1155G7, 4 Cores, No GPU, Windows 11)
 
-- **Workspace tests:** `29 / 29` passed (`0` compiler or Cargo warnings, `16 / 16` Rust-vs-Python golden router parity cases passing)
+- **Workspace tests:** `38 / 38` passed (`0` compiler or Cargo warnings, `16 / 16` Rust-vs-Python golden router parity cases passing, live `Windows.Media.Ocr` + `BLAKE3` cache + prompt-airgap tests passing)
 - **Red-team security checks blocked:** `16 / 16` (`100%`, including a live Windows `mklink /J` junction escape and zero unapproved file moves)
+- **Release binaries:** `sbup-cli.exe` (`6.13 MB`), optional read-only `sbup-mft-helper.exe` (`0.40 MB`)
+- **WizTree-style Tier-1 drive scan (real mixed folder, `58,751` files / `42.12 GB`, no-admin Win32):**
+  - Warm Tier-1 scan: `998.27 ms` (`0.998 s`; cold `3.75 s`)
+  - Auto-excluded before text indexing: `32,103` files (`9.96 GB` of video, audio, game/mod, and dev cache trees skipped)
+- **Offline built-in Windows OCR (`Windows.Media.Ocr` + `Windows.Data.Pdf`, `0 MB` added weights):**
+  - Fresh scanned PDF page render + OCR + 224 `(x, y)` word boxes: `319.90 ms`
+  - Cached repeat lookup by `BLAKE3` hash: `2.07 ms`
+- **Zero-AI extractive summary (`summarize`):** `14.74 ms` fresh on a full multi-chapter PDF, `1.90 ms` cached
 - **Modern 8-Type Base Sorter (`3,126` held-out public docs, tested plain-text-only with zero 2D-box shortcut):**
   - Overall plain-text 8-type accuracy: `88.26%` (`88.56%` Macro-F1, `0.0150` ECE; boxed `87.94%`)
   - Confident auto-route precision (`>= 0.70`): `96.02%` (`19.64%` review rate)
@@ -44,17 +55,17 @@ I am building Sbup in 7 Agile sprints so every piece gets tested on real folders
   - Archival 1990s OCR slice (`RVL-CDIP`): `82.57%` accuracy (`93.08%` confident auto-route)
   - Personal folder open-set engine (`DOC` 1-vs-rest sigmoids + `ADB` per-folder spherical radii + local drive IDF): `75.35 ms` local training (`451.6 KB` `.safetensors`), `0` false personal-folder captures on loose files
 - **400-file release benchmark (`sbup-cli bench --files 400`):**
-  - Cold scan + index: `224.46 ms`
-  - Warm re-scan (`0` changed files): `30.54 ms`
-  - Hybrid search median latency: `1.40 ms`
-  - Apply + 1-click undo (`100%` SHA-256 parity): `28.24 ms` / `17.12 ms`
-  - SQLite index size: `1,048 KB`
+  - Cold scan + index: `232.48 ms`
+  - Warm re-scan (`0` changed files): `12.51 ms` (`18.6x` faster)
+  - Hybrid search median latency: `1.62 ms`
+  - Apply + 1-click undo (`100%` SHA-256 parity): `23.79 ms` / `14.11 ms`
+  - SQLite index size: `1,060 KB`
 
 ## Quick Start (Build & Try Safely)
 
 ```powershell
 cargo test --workspace
-cargo build --release -p sbup-cli
+cargo build --release --bin sbup-cli --bin sbup-mft-helper
 ```
 
 Run the self-contained 400-file throwaway benchmark (cleans up its own temp folder):
@@ -63,11 +74,14 @@ Run the self-contained 400-file throwaway benchmark (cleans up its own temp fold
 .\target\release\sbup-cli.exe bench --files 400
 ```
 
-Run read-only scan, search, and duplicate checks on a folder (adding `--app-data-db` keeps the SQLite index under `%LOCALAPPDATA%\Sbup\indexes\` so no hidden folders are placed inside your directory):
+Run read-only drive mapping, scanning, OCR inspection, summaries, search, sorting, and duplicate checks on a folder (adding `--app-data-db` keeps the SQLite index under `%LOCALAPPDATA%\Sbup\indexes\` so no hidden folders are placed inside your directory):
 
 ```powershell
+.\target\release\sbup-cli.exe drive-map --root "C:\path\to\folder" --top 15 --app-data-db
 .\target\release\sbup-cli.exe scan --root "C:\path\to\folder" --app-data-db
 .\target\release\sbup-cli.exe search --root "C:\path\to\folder" --query "invoice" --top-k 5 --app-data-db
+.\target\release\sbup-cli.exe summarize --root "C:\path\to\folder" --file "report.pdf" --sentences 4 --app-data-db
+.\target\release\sbup-cli.exe ocr --root "C:\path\to\folder" --file "scan.pdf" --app-data-db
 .\target\release\sbup-cli.exe dedup --root "C:\path\to\folder" --app-data-db
 .\target\release\sbup-cli.exe sort --root "C:\path\to\folder" --keep-names --app-data-db
 .\target\release\sbup-cli.exe teach --root "C:\path\to\folder" --app-data-db
@@ -87,12 +101,13 @@ Preview, apply, and undo a move:
 
 - `crates/sbup-contracts`: Frozen v2 JSON/SQL contracts, pure-Rust 4,096-vocab `uint16` byte-level BPE tokenizer, and text sanitizer.
 - `crates/sbup-api`: UI-agnostic `EngineCommand` / `EngineEvent` boundary and traits (`DriveScanner`, `DocumentExtractor`, `OcrProvider`).
-- `crates/sbup-ntfs`: Windows NTFS path firewall, junction/reparse guard, single-pass `SHA-256` + `BLAKE3` hasher, and safe directory walker.
-- `crates/sbup-extract`: Zero-handle-leak text, OpenXML, and selectable-text PDF extractor plus heading-aware chunker.
+- `crates/sbup-ntfs`: Windows NTFS path firewall, junction/reparse guard, 4-thread native Win32 `FindFirstFileExW` Tier-1 scanner, smart OS/dev/media auto-exclusions, `notify 9.0.1` folder watcher, and optional `$MFT`/USN Named-Pipe client.
+- `crates/sbup-mft-helper`: Optional standalone read-only elevated `$MFT`/USN Change Journal helper binary locked with a per-user Windows SDDL Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`).
+- `crates/sbup-extract`: Hardened zero-handle-leak text, OpenXML (`.docx`/`.xlsx`/`.pptx`), and `/ToUnicode` PDF extractors, Windows 11 built-in `Windows.Media.Ocr` + `Windows.Data.Pdf` provider (`0 MB` weights), zero-AI extractive summarizer, and heading-aware chunker.
 - `crates/sbup-journal`: Content-hashed dry-run manifests (`MOVE`, `RENAME`, `QUARANTINE`, `TAG`), pre-flight TOCTOU verification, and SQLite undo journal (`rusqlite 0.44.0`).
-- `crates/sbup-index`: SQLite WAL + FTS5 + dynamic `sqlite-vec 0.1.9` (`vec_int8`) hybrid search and pure-Rust MinHash LSH + SpotSigs duplicate detector.
-- `crates/sbup-router`: Pure-Rust modern 8-type document sorter (`safetensors` NB-SVM/TF-IDF + 88d spatial + 4-layer 192-token layout encoder), `vX.Y.Z`-safe date extractor, `<10 s` personal folder trainer, and `<5 ms` SQLite `routing_feedback` continual learner.
-- `crates/sbup-engine` & `crates/sbup-cli`: Airgapped engine coordinator, terminal runner (`scan`, `search`, `dedup`, `teach`, `sort`, `feedback`, `plan-move`, `apply`, `undo`, `journal`, `bench`), and red-team + Sprint 2 integration test suites.
+- `crates/sbup-index`: SQLite WAL + `drive_volumes` + `ocr_cache` (`BLAKE3`) + `summary_cache` + FTS5 + dynamic `sqlite-vec 0.1.9` (`vec_int8`) hybrid search and pure-Rust MinHash LSH + SpotSigs duplicate detector.
+- `crates/sbup-router`: Pure-Rust modern 8-type document sorter (`safetensors` 14-subhead-to-8-base NB-SVM/SVC/LR + 88d spatial features fed by live OCR boxes), `vX.Y.Z`-safe date extractor, `<10 s` open-set `DOC`+`ADB` personal folder trainer, and `<5 ms` SQLite `routing_feedback` continual learner.
+- `crates/sbup-engine` & `crates/sbup-cli`: Airgapped engine coordinator, terminal runner (`scan`, `drive-map`, `search`, `summarize`, `ocr`, `dedup`, `teach`, `sort`, `feedback`, `plan-move`, `apply`, `undo`, `journal`, `bench`), and red-team + Sprint 2 + Sprint 3 integration test suites.
 - `crates/sbup-brain`: Ready crate shell for Sprint 4.
 
 ## License

@@ -4,6 +4,7 @@ members = [
     "crates/sbup-contracts",
     "crates/sbup-api",
     "crates/sbup-ntfs",
+    "crates/sbup-mft-helper",
     "crates/sbup-extract",
     "crates/sbup-index",
     "crates/sbup-router",
@@ -33,3 +34,5 @@ sqlite-vec = "0.1.9"
 safetensors = "0.5"
 unicode-normalization = "0.1"
 tempfile = "3.14"
+notify = "9.0.1"
+windows = "0.101.0"

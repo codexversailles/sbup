@@ -31,14 +31,40 @@ fn open_engine_from_args(args: &[String]) -> Result<SbupEngine, String> {
     };
     let svd_dir = flag_value(args, "--svd-dir").map(PathBuf::from);
     let router_dir = flag_value(args, "--router-dir").map(PathBuf::from);
+    let mut prefs = UiPrefs::default();
+    if has_flag(args, "--turbo") {
+        prefs.turbo_ntfs_enabled = true;
+    }
+    if has_flag(args, "--no-ocr") {
+        prefs.ocr_enabled = false;
+    }
+    if let Some(mb) = flag_value(args, "--max-ram-mb").and_then(|v| v.parse::<u32>().ok()) {
+        prefs.max_ram_mb = mb.clamp(128, 4096);
+    }
     SbupEngine::open_with_models(
         &root,
         location,
-        UiPrefs::default(),
+        prefs,
         svd_dir.as_deref(),
         router_dir.as_deref(),
     )
     .map_err(|e| e.to_string())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn run_bench(file_count: usize) -> Result<(), String> {
@@ -121,10 +147,11 @@ fn run_cli() -> Result<(), String> {
     if args.len() <= 1 {
         let engine = SbupEngine::new(UiPrefs::default());
         println!(
-            "Sbup v{} (turbo_ntfs={}, threads={})",
+            "Sbup v{} (turbo_ntfs={}, threads={}, ram_budget_mb={})",
             env!("CARGO_PKG_VERSION"),
             engine.prefs().turbo_ntfs_enabled,
-            engine.prefs().max_worker_threads
+            engine.prefs().max_worker_threads,
+            engine.prefs().max_ram_mb
         );
         return Ok(());
     }
@@ -136,19 +163,128 @@ fn run_cli() -> Result<(), String> {
         "scan" => {
             let eng = open_engine_from_args(rest)?;
             let subpath = flag_value(rest, "--subpath").unwrap_or_else(|| ".".to_string());
-            let m = eng.refresh_index(&subpath).map_err(|e| e.to_string())?;
+            let mut opts = eng.default_refresh_options();
+            opts.use_turbo_ntfs = has_flag(rest, "--turbo");
+            opts.ocr_enabled = !has_flag(rest, "--no-ocr");
+            opts.include_excluded = has_flag(rest, "--include-excluded");
+            opts.tier1_only = has_flag(rest, "--tier1-only");
+            let m = eng
+                .refresh_index_with_options(&subpath, &opts)
+                .map_err(|e| e.to_string())?;
             println!(
-                "Scanned {} files ({} indexed, {} unchanged, {} removed | skipped locks={}, reparse={}, unsafe={}) in {:.2} ms | DB {:.1} KB",
+                "Scanned {} files [{}] ({} indexed, {} unchanged, {} excluded, {} removed | OCR pages={}, cache_hits={} | skipped locks={}, reparse={}, unsafe={}) in {:.2} ms | DB {:.1} KB",
                 m.total_files,
+                m.scan_mode,
                 m.indexed_new_or_changed,
                 m.unchanged_skipped,
+                m.excluded_files,
                 m.removed_files,
+                m.ocr_pages_run,
+                m.ocr_cache_hits,
                 m.skipped_lock_files,
                 m.skipped_reparse_points,
                 m.skipped_unsafe_names,
                 m.elapsed_ms,
                 m.db_size_kb,
             );
+            if let Some(note) = m.fallback_note {
+                println!("  note: {note}");
+            }
+        }
+        "drive-map" => {
+            let eng = open_engine_from_args(rest)?;
+            let subpath = flag_value(rest, "--subpath").unwrap_or_else(|| ".".to_string());
+            let top_n = flag_value(rest, "--top")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(15);
+            let mut opts = eng.default_refresh_options();
+            opts.use_turbo_ntfs = has_flag(rest, "--turbo");
+            opts.include_excluded = has_flag(rest, "--include-excluded");
+            opts.tier1_only = true;
+            let map = eng
+                .drive_map(&subpath, top_n, &opts)
+                .map_err(|e| e.to_string())?;
+            println!("\n=== Sbup Drive Map [{}] ({:.2} ms) ===", map.scan_mode, map.elapsed_ms);
+            println!(
+                "  Total files    : {} ({})",
+                map.total_files,
+                format_bytes(map.total_bytes)
+            );
+            println!("  Document files : {}", map.doc_files);
+            println!(
+                "  Auto-excluded  : {} ({}) [skipped during text indexing]",
+                map.excluded_files,
+                format_bytes(map.excluded_bytes)
+            );
+            if let Some(note) = map.fallback_note {
+                println!("  Note           : {note}");
+            }
+            println!("\nTop Folders:");
+            for f in map.folders {
+                let status = if f.is_excluded {
+                    "auto-excluded"
+                } else {
+                    "indexed"
+                };
+                println!(
+                    "  {:>10} | {:>6} files ({:>4} docs) | {:<13} | {}",
+                    format_bytes(f.total_bytes),
+                    f.file_count,
+                    f.doc_count,
+                    status,
+                    f.folder
+                );
+            }
+        }
+        "summarize" => {
+            let eng = open_engine_from_args(rest)?;
+            let file = flag_value(rest, "--file")
+                .ok_or_else(|| "missing --file <REL_PATH>".to_string())?;
+            let max_s = flag_value(rest, "--sentences")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4);
+            let res = eng
+                .summarize_file(&file, max_s)
+                .map_err(|e| e.to_string())?;
+            let tag = if res.cached { "cached" } else { "computed" };
+            println!(
+                "\nSummary for {} ({} sentence(s), {}, {:.2} ms):",
+                res.rel_path,
+                res.sentences.len(),
+                tag,
+                res.elapsed_ms
+            );
+            if res.sentences.is_empty() {
+                println!("  (no readable text to summarize)");
+            } else {
+                for (idx, s) in res.sentences.iter().enumerate() {
+                    println!("  {}. {}", idx + 1, s);
+                }
+            }
+        }
+        "ocr" => {
+            let eng = open_engine_from_args(rest)?;
+            let file = flag_value(rest, "--file")
+                .ok_or_else(|| "missing --file <REL_PATH>".to_string())?;
+            let max_p = flag_value(rest, "--pages")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5);
+            let res = eng.inspect_ocr(&file, max_p).map_err(|e| e.to_string())?;
+            let tag = if res.cached { "cache hit" } else { "fresh OCR" };
+            println!(
+                "OCR {} [lang={}, pages={}, boxes={}, {}, {:.2} ms]",
+                res.rel_path,
+                res.lang,
+                res.page_count,
+                res.boxes.len(),
+                tag,
+                res.elapsed_ms
+            );
+            if res.text.trim().is_empty() {
+                println!("  (no readable text detected)");
+            } else {
+                println!("\n{}", res.text);
+            }
         }
         "search" => {
             let eng = open_engine_from_args(rest)?;
@@ -341,7 +477,11 @@ fn run_cli() -> Result<(), String> {
                 }
                 if r.plan.needs_review {
                     let why = if r.plan.confidence <= 0.001 {
-                        "empty or image/scan (needs OCR)".to_string()
+                        if eng.prefs().ocr_enabled {
+                            "no readable text".to_string()
+                        } else {
+                            "empty or image/scan (needs OCR)".to_string()
+                        }
                     } else {
                         "unsure".to_string()
                     };
@@ -436,7 +576,7 @@ fn run_cli() -> Result<(), String> {
         }
         other => {
             return Err(format!(
-                "unknown subcommand {other:?}; expected scan, search, dedup, teach, sort, feedback, plan-move, apply, undo, journal, or bench"
+                "unknown subcommand {other:?}; expected scan, drive-map, search, summarize, ocr, dedup, teach, sort, feedback, plan-move, apply, undo, journal, or bench"
             ));
         }
     }

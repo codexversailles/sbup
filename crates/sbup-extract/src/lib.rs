@@ -1,16 +1,26 @@
+pub mod ocr_winrt;
+pub mod office;
+pub mod pdf;
+pub mod summarize;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use flate2::read::ZlibDecoder;
 use regex::{Captures, Regex};
 use sbup_api::{ApiError, DocumentExtractor};
 use thiserror::Error;
-use zip::ZipArchive;
 
-const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub use ocr_winrt::{WinRtOcrProvider, is_ocr_image_extension, merge_ocr_pages};
+pub use office::{
+    extract_docx_bytes, extract_docx_embedded_images, extract_pptx_bytes,
+    extract_pptx_embedded_images, extract_xlsx_bytes,
+};
+pub use pdf::{extract_pdf_bytes, needs_ocr_fallback};
+pub use summarize::summarize_text;
+
+const DEFAULT_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_CHARS: usize = 900;
 const DEFAULT_OVERLAP_CHARS: usize = 150;
 const DEFAULT_MIN_CHUNK_CHARS: usize = 40;
@@ -118,6 +128,11 @@ pub fn is_extractable_extension(ext: &str) -> bool {
     TEXT_EXTENSIONS.contains(&clean.as_str())
         || OFFICE_EXTENSIONS.contains(&clean.as_str())
         || PDF_EXTENSIONS.contains(&clean.as_str())
+}
+
+pub fn is_ocr_candidate_extension(ext: &str) -> bool {
+    let clean = normalize_ext(ext);
+    is_ocr_image_extension(&clean) || matches!(clean.as_str(), "pdf" | "docx" | "pptx")
 }
 
 fn normalize_newlines(text: &str) -> String {
@@ -276,487 +291,7 @@ pub fn sanitize_document_text(raw_text: &str, pages: Option<&[String]>) -> Strin
     }
 }
 
-fn unescape_xml(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(rel_end) = raw[i..].find(';') {
-                let entity = &raw[i + 1..i + rel_end];
-                let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if entity.starts_with('#') => {
-                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += rel_end + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = raw[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn extract_xml_paragraphs(xml: &str, paragraph_local: &str, text_local: &str) -> Vec<String> {
-    let mut paragraphs = Vec::new();
-    let mut cur_para = String::new();
-    let mut in_para = false;
-    let mut in_text = false;
-
-    let bytes = xml.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let Some(end_rel) = xml[i..].find('>') else {
-                break;
-            };
-            let tag_inner = xml[i + 1..i + end_rel].trim();
-            i += end_rel + 1;
-            if tag_inner.is_empty()
-                || tag_inner.starts_with('?')
-                || tag_inner.starts_with('!')
-            {
-                continue;
-            }
-            let is_closing = tag_inner.starts_with('/');
-            let is_self_closing = tag_inner.ends_with('/');
-            let name_raw = tag_inner
-                .trim_start_matches('/')
-                .trim_end_matches('/')
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            let local = name_raw.rsplit(':').next().unwrap_or(name_raw);
-
-            if local == paragraph_local {
-                if is_closing {
-                    let trimmed = cur_para.trim().to_string();
-                    if !trimmed.is_empty() {
-                        paragraphs.push(trimmed);
-                    }
-                    cur_para.clear();
-                    in_para = false;
-                    in_text = false;
-                } else if !is_self_closing {
-                    cur_para.clear();
-                    in_para = true;
-                }
-            } else if local == text_local && in_para {
-                if is_closing {
-                    in_text = false;
-                } else if !is_self_closing {
-                    in_text = true;
-                }
-            } else if local == "tab" && in_para {
-                cur_para.push(' ');
-            } else if local == "br" && in_para {
-                cur_para.push('\n');
-            }
-        } else {
-            let next_tag = xml[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-            if in_para && in_text {
-                cur_para.push_str(&unescape_xml(&xml[i..next_tag]));
-            }
-            i = next_tag;
-        }
-    }
-    paragraphs
-}
-
-fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut xml = String::new();
-    match archive.by_name("word/document.xml") {
-        Ok(mut entry) => {
-            entry.read_to_string(&mut xml)?;
-        }
-        Err(_) => return Ok(String::new()),
-    }
-    Ok(extract_xml_paragraphs(&xml, "p", "t").join("\n"))
-}
-
-fn extract_xlsx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut xml = String::new();
-    match archive.by_name("xl/sharedStrings.xml") {
-        Ok(mut entry) => {
-            entry.read_to_string(&mut xml)?;
-        }
-        Err(_) => return Ok(String::new()),
-    }
-    Ok(extract_xml_paragraphs(&xml, "si", "t").join("\n"))
-}
-
-fn extract_pptx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut slide_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            let name = archive.by_index(i).ok()?.name().to_string();
-            (name.starts_with("ppt/slides/slide") && name.ends_with(".xml")).then_some(name)
-        })
-        .collect();
-    slide_names.sort();
-    let mut slides = Vec::new();
-    for name in slide_names.into_iter().take(40) {
-        if let Ok(mut entry) = archive.by_name(&name) {
-            let mut xml = String::new();
-            if entry.read_to_string(&mut xml).is_ok() {
-                let paras = extract_xml_paragraphs(&xml, "p", "t");
-                if !paras.is_empty() {
-                    slides.push(paras.join("\n"));
-                }
-            }
-        }
-    }
-    Ok(slides.join("\n\n"))
-}
-
-fn decode_pdf_literal_string(bytes: &[u8], start: usize) -> (String, usize) {
-    let mut out = Vec::new();
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            i += 1;
-            match bytes[i] {
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b't' => out.push(b'\t'),
-                b'b' => out.push(0x08),
-                b'f' => out.push(0x0c),
-                b'(' => out.push(b'('),
-                b')' => out.push(b')'),
-                b'\\' => out.push(b'\\'),
-                b'\r' => {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                        i += 1;
-                    }
-                }
-                b'\n' => {}
-                d if (b'0'..=b'7').contains(&d) => {
-                    let mut val = (d - b'0') as u32;
-                    for _ in 0..2 {
-                        if i + 1 < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1]) {
-                            i += 1;
-                            val = val * 8 + (bytes[i] - b'0') as u32;
-                        } else {
-                            break;
-                        }
-                    }
-                    out.push((val & 0xff) as u8);
-                }
-                other => out.push(other),
-            }
-            i += 1;
-        } else if b == b'(' {
-            depth += 1;
-            out.push(b);
-            i += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth > 0 {
-                out.push(b);
-            }
-            i += 1;
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    let decoded = if out.len() >= 2 && out[0] == 0xfe && out[1] == 0xff {
-        let units: Vec<u16> = out[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        out.into_iter().map(|b| b as char).collect()
-    };
-    (decoded, i)
-}
-
-fn decode_pdf_hex_string(bytes: &[u8], start: usize) -> (String, usize) {
-    let mut hex = Vec::new();
-    let mut i = start + 1;
-    while i < bytes.len() && bytes[i] != b'>' {
-        let b = bytes[i];
-        if b.is_ascii_hexdigit() {
-            hex.push(b);
-        }
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'>' {
-        i += 1;
-    }
-    if hex.len() % 2 == 1 {
-        hex.push(b'0');
-    }
-    let mut raw = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.chunks_exact(2) {
-        let s = std::str::from_utf8(pair).unwrap_or("20");
-        if let Ok(v) = u8::from_str_radix(s, 16) {
-            raw.push(v);
-        }
-    }
-    let decoded = if raw.len() >= 2 && raw[0] == 0xfe && raw[1] == 0xff {
-        let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        raw.into_iter()
-            .filter(|&b| b >= 0x20 || b == b'\n' || b == b'\t')
-            .map(|b| b as char)
-            .collect()
-    };
-    (decoded, i)
-}
-
-fn parse_pdf_content_stream(stream: &[u8]) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur_line = String::new();
-    let mut in_text_obj = false;
-    let mut pending_strings: Vec<String> = Vec::new();
-    let mut i = 0usize;
-
-    while i < stream.len() {
-        let b = stream[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'%' {
-            while i < stream.len() && stream[i] != b'\n' && stream[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'(' {
-            let (s, next_i) = decode_pdf_literal_string(stream, i);
-            if in_text_obj {
-                pending_strings.push(s);
-            }
-            i = next_i;
-            continue;
-        }
-        if b == b'<' {
-            if i + 1 < stream.len() && stream[i + 1] == b'<' {
-                i += 2;
-                continue;
-            }
-            let (s, next_i) = decode_pdf_hex_string(stream, i);
-            if in_text_obj {
-                pending_strings.push(s);
-            }
-            i = next_i;
-            continue;
-        }
-        if b == b'[' {
-            i += 1;
-            let mut arr_text = String::new();
-            while i < stream.len() && stream[i] != b']' {
-                if stream[i] == b'(' {
-                    let (s, next_i) = decode_pdf_literal_string(stream, i);
-                    arr_text.push_str(&s);
-                    i = next_i;
-                } else if stream[i] == b'<' && !(i + 1 < stream.len() && stream[i + 1] == b'<') {
-                    let (s, next_i) = decode_pdf_hex_string(stream, i);
-                    arr_text.push_str(&s);
-                    i = next_i;
-                } else if stream[i] == b'-' || stream[i].is_ascii_digit() {
-                    let start_num = i;
-                    i += 1;
-                    while i < stream.len()
-                        && (stream[i].is_ascii_digit() || stream[i] == b'.')
-                    {
-                        i += 1;
-                    }
-                    if let Ok(num_str) = std::str::from_utf8(&stream[start_num..i]) {
-                        if let Ok(kern) = num_str.parse::<f32>() {
-                            if kern < -180.0 && !arr_text.ends_with(' ') {
-                                arr_text.push(' ');
-                            }
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if i < stream.len() && stream[i] == b']' {
-                i += 1;
-            }
-            if in_text_obj && !arr_text.is_empty() {
-                pending_strings.push(arr_text);
-            }
-            continue;
-        }
-        if matches!(b, b'/' | b'>' | b']' | b')') {
-            i += 1;
-            continue;
-        }
-        let start_tok = i;
-        while i < stream.len()
-            && !stream[i].is_ascii_whitespace()
-            && !matches!(stream[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
-        {
-            i += 1;
-        }
-        if i == start_tok {
-            i += 1;
-            continue;
-        }
-        let tok = &stream[start_tok..i];
-        match tok {
-            b"BT" => {
-                in_text_obj = true;
-                pending_strings.clear();
-            }
-            b"ET" => {
-                let trimmed = cur_line.trim().to_string();
-                if !trimmed.is_empty() {
-                    lines.push(trimmed);
-                }
-                cur_line.clear();
-                pending_strings.clear();
-                in_text_obj = false;
-            }
-            b"Tj" | b"TJ" => {
-                if in_text_obj {
-                    for s in pending_strings.drain(..) {
-                        cur_line.push_str(&s);
-                    }
-                }
-            }
-            b"'" | b"\"" => {
-                if in_text_obj {
-                    let trimmed = cur_line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        lines.push(trimmed);
-                    }
-                    cur_line.clear();
-                    for s in pending_strings.drain(..) {
-                        cur_line.push_str(&s);
-                    }
-                }
-            }
-            b"T*" | b"Td" | b"TD" | b"Tm" => {
-                if in_text_obj {
-                    let trimmed = cur_line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        lines.push(trimmed);
-                    }
-                    cur_line.clear();
-                }
-                pending_strings.clear();
-            }
-            _ => {}
-        }
-    }
-    let tail = cur_line.trim().to_string();
-    if !tail.is_empty() {
-        lines.push(tail);
-    }
-    lines
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > haystack.len() {
-        return None;
-    }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|pos| from + pos)
-}
-
-fn extract_pdf_bytes(bytes: &[u8]) -> (String, Vec<String>) {
-    let mut pages = Vec::new();
-    let mut pos = 0usize;
-    while let Some(stream_kw) = find_bytes(bytes, b"stream", pos) {
-        let search_floor = stream_kw.saturating_sub(512);
-        let dict_start = bytes[search_floor..stream_kw]
-            .windows(2)
-            .rposition(|w| w == b"<<")
-            .map(|rel| search_floor + rel)
-            .unwrap_or(search_floor);
-        let dict_slice = &bytes[dict_start..stream_kw];
-        let is_binary_media = find_bytes(dict_slice, b"/Image", 0).is_some()
-            || find_bytes(dict_slice, b"DCTDecode", 0).is_some()
-            || find_bytes(dict_slice, b"JPXDecode", 0).is_some()
-            || find_bytes(dict_slice, b"JBIG2Decode", 0).is_some()
-            || find_bytes(dict_slice, b"CCITTFaxDecode", 0).is_some();
-        let is_flate = find_bytes(dict_slice, b"FlateDecode", 0).is_some();
-
-        let mut data_start = stream_kw + b"stream".len();
-        if data_start < bytes.len() && bytes[data_start] == b'\r' {
-            data_start += 1;
-        }
-        if data_start < bytes.len() && bytes[data_start] == b'\n' {
-            data_start += 1;
-        }
-        let Some(end_kw) = find_bytes(bytes, b"endstream", data_start) else {
-            break;
-        };
-        if is_binary_media {
-            pos = end_kw + b"endstream".len();
-            continue;
-        }
-        let mut data_end = end_kw;
-        while data_end > data_start
-            && (bytes[data_end - 1] == b'\n' || bytes[data_end - 1] == b'\r')
-        {
-            data_end -= 1;
-        }
-        let raw_stream = &bytes[data_start..data_end];
-        let decoded_buf: Vec<u8> = if is_flate {
-            let mut dec = ZlibDecoder::new(raw_stream).take(2 * 1024 * 1024);
-            let mut out = Vec::new();
-            if dec.read_to_end(&mut out).is_ok() {
-                out
-            } else {
-                Vec::new()
-            }
-        } else if raw_stream.len() <= 2 * 1024 * 1024 {
-            raw_stream.to_vec()
-        } else {
-            Vec::new()
-        };
-
-        if !decoded_buf.is_empty() && find_bytes(&decoded_buf, b"BT", 0).is_some() {
-            let lines = parse_pdf_content_stream(&decoded_buf);
-            if !lines.is_empty() {
-                pages.push(lines.join("\n"));
-                if pages.len() >= 25 {
-                    break;
-                }
-            }
-        }
-        pos = end_kw + b"endstream".len();
-    }
-    let joined = pages.join("\n\n");
-    (joined, pages)
-}
-
-fn derive_title(cleaned_text: &str, rel_path: &str) -> String {
+pub fn derive_title(cleaned_text: &str, rel_path: &str) -> String {
     for line in cleaned_text.lines() {
         let trimmed = line.trim().trim_start_matches('#').trim();
         if trimmed.chars().count() >= 3 {
@@ -768,6 +303,38 @@ fn derive_title(cleaned_text: &str, rel_path: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(rel_path)
         .to_string()
+}
+
+pub fn build_extracted_document_from_text(
+    rel_path: &str,
+    source_type: &str,
+    raw_text: String,
+    pages_opt: Option<&[String]>,
+    raw_bytes: u64,
+) -> ExtractedDocument {
+    let cleaned_text = sanitize_document_text(&raw_text, pages_opt);
+    let clean_bytes = cleaned_text.len() as u64;
+    let hash_input = if cleaned_text.is_empty() {
+        rel_path.as_bytes()
+    } else {
+        cleaned_text.as_bytes()
+    };
+    let content_hash = blake3::hash(hash_input).to_hex()[..32].to_string();
+    let title = derive_title(&cleaned_text, rel_path);
+    ExtractedDocument {
+        rel_path: rel_path.to_string(),
+        title,
+        source_type: if source_type.is_empty() {
+            "unknown".to_string()
+        } else {
+            source_type.to_string()
+        },
+        raw_text,
+        cleaned_text,
+        raw_bytes,
+        clean_bytes,
+        content_hash,
+    }
 }
 
 pub fn extract_document(
@@ -805,31 +372,13 @@ pub fn extract_document(
         (String::new(), None)
     };
 
-    let cleaned_text = sanitize_document_text(&raw_text, pages_opt.as_deref());
-    let clean_bytes = cleaned_text.len() as u64;
-    let hash_input = if cleaned_text.is_empty() {
-        rel_path.as_bytes()
-    } else {
-        cleaned_text.as_bytes()
-    };
-    let content_hash = blake3::hash(hash_input).to_hex()[..32].to_string();
-    let title = derive_title(&cleaned_text, rel_path);
-    let source_type = if ext.is_empty() {
-        "unknown".to_string()
-    } else {
-        ext
-    };
-
-    Ok(ExtractedDocument {
-        rel_path: rel_path.to_string(),
-        title,
-        source_type,
+    Ok(build_extracted_document_from_text(
+        rel_path,
+        &ext,
         raw_text,
-        cleaned_text,
+        pages_opt.as_deref(),
         raw_bytes,
-        clean_bytes,
-        content_hash,
-    })
+    ))
 }
 
 fn detect_heading(line: &str) -> Option<String> {
@@ -976,6 +525,7 @@ impl DocumentExtractor for BaselineExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sbup_api::OcrProvider;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -995,26 +545,84 @@ mod tests {
     }
 
     #[test]
-    fn docx_extractor_reads_xml_paragraphs_and_closes_handle() {
+    fn docx_extractor_reads_headers_tables_and_embedded_media() {
         let dir = tempfile::tempdir().expect("tempdir");
         let docx_path = dir.path().join("memo.docx");
         let file = fs::File::create(&docx_path).expect("create");
         let mut zw = zip::ZipWriter::new(file);
         let opts = SimpleFileOptions::default();
+        zw.start_file("word/header1.xml", opts).expect("hdr");
+        zw.write_all(
+            br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>OFFICE LETTERHEAD</w:t></w:r></w:p></w:hdr>"#,
+        )
+        .expect("write hdr");
         zw.start_file("word/document.xml", opts).expect("start");
         zw.write_all(
-            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello &amp; Welcome</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p></w:body></w:document>"#,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello &amp; Welcome</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$450.00</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
         )
         .expect("write");
+        zw.start_file("word/media/image1.png", opts).expect("img");
+        zw.write_all(b"\x89PNG\r\n\x1a\nfake").expect("write img");
         zw.finish().expect("finish");
 
         let doc = extract_document(&docx_path, "memo.docx").expect("extract");
+        assert!(doc.cleaned_text.contains("OFFICE LETTERHEAD"));
         assert!(doc.cleaned_text.contains("Hello & Welcome"));
-        assert!(doc.cleaned_text.contains("Second paragraph"));
+        assert!(doc.cleaned_text.contains("$450.00"));
+        let imgs = extract_docx_embedded_images(&fs::read(&docx_path).expect("read"), 4);
+        assert_eq!(imgs.len(), 1);
     }
 
     #[test]
-    fn pdf_extractor_reads_flatedecode_text_stream() {
+    fn xlsx_and_pptx_extract_sheets_numeric_cells_and_ordered_slides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let xlsx_path = dir.path().join("budget.xlsx");
+        let mut zw = zip::ZipWriter::new(fs::File::create(&xlsx_path).expect("xlsx"));
+        let opts = SimpleFileOptions::default();
+        zw.start_file("xl/workbook.xml", opts).expect("wb");
+        zw.write_all(br#"<workbook><sheets><sheet name="Q1 Budget" sheetId="1"/></sheets></workbook>"#)
+            .expect("wbw");
+        zw.start_file("xl/sharedStrings.xml", opts).expect("ss");
+        zw.write_all(br#"<sst><si><t>Office Supplies</t></si></sst>"#)
+            .expect("ssw");
+        zw.start_file("xl/worksheets/sheet1.xml", opts).expect("s1");
+        zw.write_all(br#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>1295.50</v></c><c t="inlineStr"><is><t>Approved</t></is></c></row></sheetData></worksheet>"#)
+            .expect("s1w");
+        zw.finish().expect("finish xlsx");
+
+        let xdoc = extract_document(&xlsx_path, "budget.xlsx").expect("extract xlsx");
+        assert!(xdoc.cleaned_text.contains("Q1 Budget"));
+        assert!(xdoc.cleaned_text.contains("Office Supplies"));
+        assert!(xdoc.cleaned_text.contains("1295.50"));
+        assert!(xdoc.cleaned_text.contains("Approved"));
+
+        let pptx_path = dir.path().join("deck.pptx");
+        let mut pz = zip::ZipWriter::new(fs::File::create(&pptx_path).expect("pptx"));
+        pz.start_file("ppt/slides/slide10.xml", opts).expect("s10");
+        pz.write_all(br#"<p:sld><a:p><a:r><a:t>Slide Ten Conclusion</a:t></a:r></a:p></p:sld>"#)
+            .expect("s10w");
+        pz.start_file("ppt/slides/slide2.xml", opts).expect("s2");
+        pz.write_all(br#"<p:sld><a:p><a:r><a:t>Slide Two Intro</a:t></a:r></a:p></p:sld>"#)
+            .expect("s2w");
+        pz.start_file("ppt/notesSlides/notesSlide2.xml", opts)
+            .expect("n2");
+        pz.write_all(br#"<p:notes><a:p><a:r><a:t>Speaker Note Details</a:t></a:r></a:p></p:notes>"#)
+            .expect("n2w");
+        pz.finish().expect("finish pptx");
+
+        let pdoc = extract_document(&pptx_path, "deck.pptx").expect("extract pptx");
+        let idx2 = pdoc.cleaned_text.find("Slide Two Intro").expect("slide 2");
+        let idx10 = pdoc
+            .cleaned_text
+            .find("Slide Ten Conclusion")
+            .expect("slide 10");
+        assert!(idx2 < idx10);
+        assert!(pdoc.cleaned_text.contains("Speaker Note Details"));
+    }
+
+    #[test]
+    fn pdf_extractor_reads_flatedecode_and_tounicode_cmap() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pdf_path = dir.path().join("invoice.pdf");
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1032,6 +640,10 @@ mod tests {
 
         let doc = extract_document(&pdf_path, "invoice.pdf").expect("extract");
         assert!(doc.cleaned_text.contains("INVOICE Northstar 8841"));
+
+        let cmap_pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 90 >>\nstream\n2 beginbfchar\n<0001> <0048>\n<0002> <0049>\nendbfchar\nendstream\nendobj\n2 0 obj\n<< /Length 40 >>\nstream\nBT /F1 12 Tf <00010002> Tj ET\nendstream\nendobj\n%%EOF\n";
+        let (joined, _) = extract_pdf_bytes(cmap_pdf);
+        assert!(joined.contains("HI"));
     }
 
     #[test]
@@ -1040,5 +652,95 @@ mod tests {
         let (joined, pages) = extract_pdf_bytes(hostile);
         assert_eq!(pages.len(), 1);
         assert!(joined.contains("Safe Text"));
+    }
+
+    #[test]
+    fn extractive_summarizer_returns_verbatim_non_redundant_sentences() {
+        let text = "Quarterly Budget Review for Northstar Operations in 2025. \
+                    The finance team approved $48,500.00 in server upgrades and backup storage on 2025-03-14. \
+                    The finance team approved $48,500.00 for server upgrades and storage backups on 2025-03-14. \
+                    All regional offices completed mandatory compliance audits ahead of the April deadline. \
+                    Dr. Elena Cruz confirmed that equipment calibration reduced power overhead by 18.5% across three facilities. \
+                    Additional warehouse shelving requests were deferred until Q3 procurement opens.";
+        let t0 = std::time::Instant::now();
+        let sents = summarize_text("Quarterly Budget Review", text, 3);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sents.len(), 3);
+        assert!(elapsed_ms < 25.0);
+        for s in &sents {
+            assert!(text.contains(s.as_str()), "non-verbatim sentence: {s}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn glyph_5x7(ch: char) -> [u8; 7] {
+        match ch {
+            'I' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F],
+            'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+            _ => [0; 7],
+        }
+    }
+
+    #[cfg(windows)]
+    fn render_test_banner_rgba8(text: &str) -> (Vec<u8>, u32, u32) {
+        let scale = 6u32;
+        let pad = 40u32;
+        let char_w = 7 * scale;
+        let width = pad * 2 + (text.len() as u32) * char_w;
+        let height = pad * 2 + 7 * scale;
+        let mut rgba = vec![255u8; (width * height * 4) as usize];
+        for (ci, ch) in text.chars().enumerate() {
+            let rows = glyph_5x7(ch);
+            let x0 = pad + (ci as u32) * char_w;
+            for (ry, bits) in rows.iter().enumerate() {
+                for cx in 0..5u32 {
+                    if (bits >> (4 - cx)) & 1 == 1 {
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                let px = x0 + cx * scale + dx;
+                                let py = pad + (ry as u32) * scale + dy;
+                                let idx = ((py * width + px) * 4) as usize;
+                                rgba[idx] = 0;
+                                rgba[idx + 1] = 0;
+                                rgba[idx + 2] = 0;
+                                rgba[idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (rgba, width, height)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_media_ocr_reads_synthesized_rgba8_and_returns_boxes() {
+        let ocr = WinRtOcrProvider::new().expect("WinRT OCR available on Windows 11");
+        let (rgba, w, h) = render_test_banner_rgba8("INVOICE TOTAL 1250");
+        let res = ocr.recognize_rgba8(&rgba, w, h).expect("recognize_rgba8");
+        let upper = res.text.to_uppercase();
+        assert!(
+            upper.contains("INVOICE") || upper.contains("TOTAL") || upper.contains("1250"),
+            "unexpected OCR output: {:?}",
+            res.text
+        );
+        assert!(!res.boxes.is_empty());
+        for b in &res.boxes {
+            assert!((0.0..=1.0).contains(&b.x));
+            assert!((0.0..=1.0).contains(&b.y));
+            assert!(b.w > 0.0 && b.h > 0.0);
+        }
     }
 }

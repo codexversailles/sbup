@@ -21,6 +21,7 @@ pub struct UiPrefs {
     pub turbo_ntfs_enabled: bool,
     pub ocr_enabled: bool,
     pub max_worker_threads: usize,
+    pub max_ram_mb: u32,
     pub review_confidence_threshold_pct: u8,
 }
 
@@ -30,6 +31,7 @@ impl Default for UiPrefs {
             turbo_ntfs_enabled: false,
             ocr_enabled: true,
             max_worker_threads: 4,
+            max_ram_mb: 600,
             review_confidence_threshold_pct: 70,
         }
     }
@@ -139,5 +141,6 @@ mod tests {
         assert!(!prefs.turbo_ntfs_enabled);
         assert!(prefs.ocr_enabled);
         assert_eq!(prefs.max_worker_threads, 4);
+        assert_eq!(prefs.max_ram_mb, 600);
     }
 }

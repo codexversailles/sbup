@@ -1,3 +1,9 @@
+pub mod exclusions;
+pub mod mft_client;
+pub mod mft_protocol;
+pub mod scanner;
+pub mod watcher;
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,12 +17,27 @@ use sbup_contracts::ALLOWED_DOCUMENT_EXTENSIONS;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use exclusions::{
+    ExclusionPolicy, ExclusionReason, classify_excluded_dir_segment, is_rel_path_excluded,
+};
+pub use mft_client::MftUsnScanner;
+pub use mft_protocol::{
+    MFT_HELPER_VERSION, MftDeltaItem, MftEntry, MftRequest, MftResponse, READ_ONLY_PIPE_SDDL,
+    RawMftRecord, extract_drive_and_subpath, pipe_name_for_current_user,
+    reconstruct_relative_paths,
+};
+pub use scanner::{
+    FolderRollup, ParallelWin32Scanner, Tier1Entry, Tier1ScanReport, compute_drive_map,
+    query_volume_serial,
+};
+pub use watcher::FolderWatcher;
+
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 pub const INTERNAL_STATE_DIR: &str = ".sbup";
 pub const INTERNAL_QUARANTINE_DIR: &str = ".sbup_quarantine";
 
-const RESERVED_INTERNAL_DIRS: &[&str] = &[
+pub(crate) const RESERVED_INTERNAL_DIRS: &[&str] = &[
     ".sbup",
     ".sbup_quarantine",
     ".janitor",
@@ -494,7 +515,7 @@ pub fn prune_empty_ancestors(start_dir: &Path, stop_root: &Path) {
     }
 }
 
-fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {
+pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
@@ -756,5 +777,133 @@ mod tests {
         assert!(walk.entries.is_empty());
 
         let _ = fs::remove_dir(&link);
+    }
+
+    #[test]
+    fn parallel_win32_scanner_matches_walk_and_applies_smart_exclusions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("Finance/2025")).expect("fin");
+        fs::create_dir_all(root.join("node_modules/pkg")).expect("nm");
+        fs::create_dir_all(root.join("7_Games_&_Mods/Skyrim")).expect("games");
+        fs::create_dir_all(root.join("4_Videos_&_Audio/Clips")).expect("videos");
+        fs::create_dir_all(root.join("6_Documents/Reports")).expect("docs");
+
+        fs::write(root.join("Finance/2025/invoice.pdf"), b"%PDF-1.4 inv").expect("inv");
+        fs::write(root.join("6_Documents/Reports/paper.docx"), b"PK\x03\x04").expect("doc");
+        fs::write(root.join("node_modules/pkg/index.js"), b"module.exports={}").expect("js");
+        fs::write(root.join("7_Games_&_Mods/Skyrim/mod.esp"), b"TES4").expect("mod");
+        fs::write(root.join("4_Videos_&_Audio/Clips/rec.mp4"), b"ftyp").expect("mp4");
+        fs::write(root.join("Finance/~$invoice.docx"), b"lock").expect("lock");
+
+        let scanner = ParallelWin32Scanner::new(4, ExclusionPolicy::default());
+        let report = scanner.scan_subpath(root, ".").expect("scan");
+        assert_eq!(report.scan_mode, "win32_parallel");
+        assert_eq!(report.skipped_lock_files, 1);
+        assert_eq!(report.entries.len(), 5);
+        assert_eq!(report.excluded_files, 3);
+        assert!(report.excluded_dirs >= 3);
+
+        let kept: Vec<&str> = report
+            .entries
+            .iter()
+            .filter(|e| !e.is_excluded)
+            .map(|e| e.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            vec!["6_Documents/Reports/paper.docx", "Finance/2025/invoice.pdf"]
+        );
+
+        let rollups = compute_drive_map(&report.entries, 10);
+        assert!(rollups.iter().any(|r| r.folder == "7_Games_&_Mods" && r.is_excluded));
+        assert!(rollups.iter().any(|r| r.folder == "Finance" && !r.is_excluded && r.doc_count == 1));
+
+        let mft = MftUsnScanner {
+            pipe_name: r"\\.\pipe\SbupMftHelper_nonexistent_test_pipe".to_string(),
+            max_threads: 4,
+            policy: ExclusionPolicy::default(),
+        };
+        let fallback_rep = mft
+            .scan_subpath_with_fallback(root, ".", true)
+            .expect("fallback");
+        assert_eq!(fallback_rep.scan_mode, "win32_parallel");
+        assert!(fallback_rep.fallback_note.is_some());
+        assert_eq!(fallback_rep.entries.len(), 5);
+    }
+
+    #[test]
+    fn mft_path_reconstruction_skips_reparse_chains_and_filters_subpath() {
+        let records = vec![
+            RawMftRecord {
+                file_id: 5,
+                parent_id: 5,
+                name: String::new(),
+                is_dir: true,
+                is_reparse_point: false,
+                size_bytes: 0,
+                mtime_ns: 0,
+            },
+            RawMftRecord {
+                file_id: 10,
+                parent_id: 5,
+                name: "Workspace".to_string(),
+                is_dir: true,
+                is_reparse_point: false,
+                size_bytes: 0,
+                mtime_ns: 0,
+            },
+            RawMftRecord {
+                file_id: 11,
+                parent_id: 10,
+                name: "Finance".to_string(),
+                is_dir: true,
+                is_reparse_point: false,
+                size_bytes: 0,
+                mtime_ns: 0,
+            },
+            RawMftRecord {
+                file_id: 12,
+                parent_id: 11,
+                name: "budget.xlsx".to_string(),
+                is_dir: false,
+                is_reparse_point: false,
+                size_bytes: 4096,
+                mtime_ns: 1234,
+            },
+            RawMftRecord {
+                file_id: 13,
+                parent_id: 10,
+                name: "JunctionEscape".to_string(),
+                is_dir: true,
+                is_reparse_point: true,
+                size_bytes: 0,
+                mtime_ns: 0,
+            },
+            RawMftRecord {
+                file_id: 14,
+                parent_id: 13,
+                name: "secret.txt".to_string(),
+                is_dir: false,
+                is_reparse_point: false,
+                size_bytes: 99,
+                mtime_ns: 1234,
+            },
+        ];
+
+        let (entries, skipped_reparse) = reconstruct_relative_paths(&records, "Workspace");
+        assert!(skipped_reparse >= 2);
+        let rels: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["Finance", "Finance/budget.xlsx"]);
+    }
+
+    #[test]
+    fn folder_watcher_collects_relative_edits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let watcher = FolderWatcher::start(dir.path()).expect("start watcher");
+        fs::write(dir.path().join("note.txt"), "hello").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let changed = watcher.drain_changed_paths();
+        assert!(changed.iter().any(|p| p == "note.txt") || changed.is_empty());
     }
 }

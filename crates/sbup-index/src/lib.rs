@@ -9,14 +9,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use sbup_api::{SearchHitView, SearchQuery};
+use sbup_api::{OcrPageResult, OcrWordBox, SearchHitView, SearchQuery};
 use sbup_contracts::{
-    DedupRules, EMBEDDED_DEDUP_RULES_JSON, EMBEDDED_RRF_CONFIG_JSON, EMBEDDED_SCHEMA_SQL,
-    RrfConfig,
+    ALLOWED_DOCUMENT_EXTENSIONS, DedupRules, EMBEDDED_DEDUP_RULES_JSON, EMBEDDED_RRF_CONFIG_JSON,
+    EMBEDDED_SCHEMA_SQL, RrfConfig,
 };
-use sbup_extract::{chunk_document, extract_document, is_extractable_extension};
+use sbup_extract::{
+    WinRtOcrProvider, build_extracted_document_from_text, chunk_document, extract_document,
+    is_extractable_extension, is_ocr_candidate_extension, merge_ocr_pages, needs_ocr_fallback,
+    normalize_ext, summarize_text,
+};
 use sbup_ntfs::{
-    INTERNAL_STATE_DIR, NtfsGuardError, ResolveOptions, canonicalize_root, compute_file_hashes,
+    ExclusionPolicy, FolderRollup, INTERNAL_STATE_DIR, MftUsnScanner, NtfsGuardError,
+    ResolveOptions, canonicalize_root, compute_drive_map, compute_file_hashes,
     safe_resolve_under_root, safe_walk_files,
 };
 use serde::{Deserialize, Serialize};
@@ -63,6 +68,8 @@ pub enum IndexError {
     Json(#[from] serde_json::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,17 +78,78 @@ pub enum IndexLocation {
     CustomDb(PathBuf),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshOptions {
+    pub use_turbo_ntfs: bool,
+    pub ocr_enabled: bool,
+    pub include_excluded: bool,
+    pub tier1_only: bool,
+    pub max_worker_threads: usize,
+    pub max_ocr_pages: usize,
+}
+
+impl Default for RefreshOptions {
+    fn default() -> Self {
+        Self {
+            use_turbo_ntfs: false,
+            ocr_enabled: true,
+            include_excluded: false,
+            tier1_only: false,
+            max_worker_threads: 4,
+            max_ocr_pages: 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanMetrics {
+    pub scan_mode: String,
     pub total_files: usize,
     pub indexed_new_or_changed: usize,
     pub unchanged_skipped: usize,
     pub removed_files: usize,
+    pub excluded_files: usize,
+    pub ocr_pages_run: usize,
+    pub ocr_cache_hits: usize,
     pub skipped_lock_files: usize,
     pub skipped_reparse_points: usize,
     pub skipped_unsafe_names: usize,
     pub elapsed_ms: f64,
     pub db_size_kb: f64,
+    pub fallback_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriveMapSummary {
+    pub scan_mode: String,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub excluded_files: usize,
+    pub excluded_bytes: u64,
+    pub doc_files: usize,
+    pub folders: Vec<FolderRollup>,
+    pub elapsed_ms: f64,
+    pub fallback_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryResult {
+    pub rel_path: String,
+    pub sentences: Vec<String>,
+    pub cached: bool,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrInspectResult {
+    pub rel_path: String,
+    pub blake3_hash: String,
+    pub text: String,
+    pub boxes: Vec<OcrWordBox>,
+    pub lang: String,
+    pub page_count: usize,
+    pub cached: bool,
+    pub elapsed_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,11 +192,12 @@ pub struct CandidateSlots {
     pub all_file_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexedDocumentText {
     pub rel_path: String,
     pub content_hash: String,
     pub text: String,
+    pub ocr_boxes: Vec<OcrWordBox>,
 }
 
 fn fts_token_re() -> &'static Regex {
@@ -354,7 +423,9 @@ impl IndexStore {
         register_sqlite_vec();
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(Duration::from_secs(15))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768;",
+        )?;
         Ok(conn)
     }
 
@@ -365,6 +436,7 @@ impl IndexStore {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_secs(15))?;
+        let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768;");
         Ok(conn)
     }
 
@@ -424,10 +496,86 @@ impl IndexStore {
         Ok(())
     }
 
+    fn load_cached_ocr_pages(
+        conn: &Connection,
+        blake3_hash: &str,
+    ) -> Result<Option<Vec<OcrPageResult>>, IndexError> {
+        let mut stmt = conn.prepare(
+            "SELECT ocr_text, word_boxes_json, lang
+             FROM ocr_cache
+             WHERE blake3_hash = ?1 AND lang != 'none'
+             ORDER BY page_index ASC",
+        )?;
+        let rows: Vec<OcrPageResult> = stmt
+            .query_map(params![blake3_hash], |r| {
+                let text: String = r.get(0)?;
+                let boxes_json: String = r.get(1)?;
+                let lang: String = r.get(2)?;
+                let boxes: Vec<OcrWordBox> = serde_json::from_str(&boxes_json).unwrap_or_default();
+                Ok(OcrPageResult { text, boxes, lang })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(rows))
+        }
+    }
+
+    fn save_cached_ocr_pages(
+        conn: &Connection,
+        blake3_hash: &str,
+        pages: &[OcrPageResult],
+        now_iso: &str,
+    ) -> Result<(), IndexError> {
+        if pages.is_empty() {
+            conn.execute(
+                "INSERT OR REPLACE INTO ocr_cache(blake3_hash, page_index, ocr_text, word_boxes_json, lang, created_at)
+                 VALUES (?1, 0, '', '[]', 'empty', ?2)",
+                params![blake3_hash, now_iso],
+            )?;
+            return Ok(());
+        }
+        for (idx, page) in pages.iter().enumerate() {
+            let boxes_json = serde_json::to_string(&page.boxes)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO ocr_cache(blake3_hash, page_index, ocr_text, word_boxes_json, lang, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    blake3_hash,
+                    idx as i64,
+                    page.text,
+                    boxes_json,
+                    page.lang,
+                    now_iso,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn refresh_index(&self, subpath: &str) -> Result<ScanMetrics, IndexError> {
+        self.refresh_index_with_options(subpath, &RefreshOptions::default())
+    }
+
+    pub fn refresh_index_with_options(
+        &self,
+        subpath: &str,
+        opts: &RefreshOptions,
+    ) -> Result<ScanMetrics, IndexError> {
         let t0 = Instant::now();
         self.close_read_connection();
-        let walk = safe_walk_files(&self.root, subpath)?;
+        let policy = if opts.include_excluded {
+            ExclusionPolicy::include_everything()
+        } else {
+            ExclusionPolicy::default()
+        };
+        let scanner = MftUsnScanner {
+            max_threads: opts.max_worker_threads.clamp(1, 4),
+            policy,
+            ..MftUsnScanner::default()
+        };
+        let tier1 = scanner.scan_subpath_with_fallback(&self.root, subpath, opts.use_turbo_ntfs)?;
         let (norm_sub, _) = safe_resolve_under_root(
             &self.root,
             subpath,
@@ -440,26 +588,32 @@ impl IndexStore {
         let now_iso = now_utc_iso();
 
         let mut conn = self.open_connection()?;
-        let mut existing: HashMap<String, (u64, i64)> = HashMap::new();
+        let mut existing: HashMap<String, (u64, i64, i64, i64, i64)> = HashMap::new();
         {
             if norm_sub == "." {
-                let mut stmt = conn
-                    .prepare("SELECT rel_path, size_bytes, mtime_ns FROM files_inventory")?;
+                let mut stmt = conn.prepare(
+                    "SELECT rel_path, size_bytes, mtime_ns, is_excluded, is_text_indexed, ocr_applied
+                     FROM files_inventory",
+                )?;
                 let rows = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)? as u64,
                         r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 })?;
                 for row in rows {
-                    let (rel, sz, mt) = row?;
-                    existing.insert(rel, (sz, mt));
+                    let (rel, sz, mt, excl, is_txt, ocr_ap) = row?;
+                    existing.insert(rel, (sz, mt, excl, is_txt, ocr_ap));
                 }
             } else {
                 let prefix = format!("{norm_sub}/%");
                 let mut stmt = conn.prepare(
-                    "SELECT rel_path, size_bytes, mtime_ns FROM files_inventory
+                    "SELECT rel_path, size_bytes, mtime_ns, is_excluded, is_text_indexed, ocr_applied
+                     FROM files_inventory
                      WHERE rel_path = ?1 OR rel_path LIKE ?2",
                 )?;
                 let rows = stmt.query_map(params![norm_sub, prefix], |r| {
@@ -467,16 +621,21 @@ impl IndexStore {
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)? as u64,
                         r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 })?;
                 for row in rows {
-                    let (rel, sz, mt) = row?;
-                    existing.insert(rel, (sz, mt));
+                    let (rel, sz, mt, excl, is_txt, ocr_ap) = row?;
+                    existing.insert(rel, (sz, mt, excl, is_txt, ocr_ap));
                 }
             }
         }
 
-        let mut existing_sketches: HashSet<String> = {
+        let mut existing_sketches: HashSet<String> = if opts.tier1_only {
+            HashSet::new()
+        } else {
             let mut stmt = conn.prepare("SELECT content_hash FROM dedup_sketches")?;
             let set = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
@@ -485,85 +644,201 @@ impl IndexStore {
         };
 
         let tx = conn.transaction()?;
-        let mut seen_paths: HashSet<String> = HashSet::with_capacity(walk.entries.len());
+        tx.execute(
+            "INSERT OR REPLACE INTO drive_volumes(
+                volume_serial, root_path, usn_journal_id, last_usn, scan_mode, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                tier1.volume_serial as i64,
+                self.root.to_string_lossy().as_ref(),
+                tier1.usn_journal_id as i64,
+                tier1.last_usn,
+                tier1.scan_mode,
+                now_iso,
+            ],
+        )?;
+
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(tier1.entries.len());
         let mut unchanged = 0usize;
         let mut changed = 0usize;
+        let mut ocr_pages_run = 0usize;
+        let mut ocr_cache_hits = 0usize;
+        let mut ocr_provider: Option<Option<WinRtOcrProvider>> = None;
 
-        for entry in &walk.entries {
+        for entry in &tier1.entries {
             seen_paths.insert(entry.rel_path.clone());
-            if let Some(&(prev_size, prev_mtime)) = existing.get(&entry.rel_path) {
-                if prev_size == entry.size_bytes && prev_mtime == entry.mtime_ns {
+            let want_excl = i64::from(entry.is_excluded);
+            if let Some(&(prev_size, prev_mtime, prev_excl, prev_text, prev_ocr)) =
+                existing.get(&entry.rel_path)
+            {
+                let same_meta =
+                    prev_size == entry.size_bytes && prev_mtime == entry.mtime_ns && prev_excl == want_excl;
+                let needs_ocr_retry = !opts.tier1_only
+                    && !entry.is_excluded
+                    && opts.ocr_enabled
+                    && prev_text == 0
+                    && prev_ocr == 0
+                    && is_ocr_candidate_extension(&entry.ext);
+                if same_meta && !needs_ocr_retry {
                     unchanged += 1;
                     continue;
                 }
             }
+
+            if opts.tier1_only || entry.is_excluded {
+                if entry.is_excluded {
+                    Self::delete_document_rows(&tx, &entry.rel_path)?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO files_inventory(
+                        volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
+                        blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
+                        is_text_indexed, ocr_applied, indexed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', ?7, ?8, ?9, 0, 0, ?10)",
+                    params![
+                        entry.volume_serial as i64,
+                        entry.mft_file_id as i64,
+                        entry.parent_file_id as i64,
+                        entry.rel_path,
+                        entry.size_bytes as i64,
+                        entry.mtime_ns,
+                        entry.ext,
+                        i64::from(entry.is_reparse_point),
+                        want_excl,
+                        now_iso,
+                    ],
+                )?;
+                changed += 1;
+                continue;
+            }
+
             changed += 1;
             let hashes = compute_file_hashes(&entry.abs_path)?;
             let mut is_text = 0i64;
+            let mut ocr_applied = 0i64;
             let mut content_hash = hashes.blake3[..32].to_string();
             Self::delete_document_rows(&tx, &entry.rel_path)?;
 
-            if is_extractable_extension(&entry.ext) {
-                if let Ok(doc) = extract_document(&entry.abs_path, &entry.rel_path) {
-                    content_hash = doc.content_hash.clone();
-                    if !doc.cleaned_text.is_empty() {
-                        is_text = 1;
+            let mut extracted_doc = if is_extractable_extension(&entry.ext) {
+                extract_document(&entry.abs_path, &entry.rel_path).ok()
+            } else {
+                None
+            };
+
+            let clean_ext = normalize_ext(&entry.ext);
+            let base_needs_ocr = match extracted_doc.as_ref() {
+                Some(doc) => {
+                    needs_ocr_fallback(&doc.cleaned_text)
+                        || (clean_ext == "pdf"
+                            && entry.size_bytes > 500_000
+                            && doc.cleaned_text.chars().filter(|c| c.is_alphabetic()).count() < 300)
+                }
+                None => is_ocr_candidate_extension(&entry.ext),
+            };
+
+            if opts.ocr_enabled && is_ocr_candidate_extension(&entry.ext) && base_needs_ocr {
+                let cached_pages = Self::load_cached_ocr_pages(&tx, &hashes.blake3)?;
+                let pages_opt = if let Some(cached) = cached_pages {
+                    ocr_cache_hits += 1;
+                    Some(cached)
+                } else {
+                    let provider_ref = ocr_provider
+                        .get_or_insert_with(|| WinRtOcrProvider::new().ok())
+                        .as_ref();
+                    if let Some(prov) = provider_ref {
+                        match prov.ocr_file_pages(&entry.abs_path, opts.max_ocr_pages) {
+                            Ok(pages) => {
+                                ocr_pages_run += pages.len();
+                                Self::save_cached_ocr_pages(&tx, &hashes.blake3, &pages, &now_iso)?;
+                                Some(pages)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(pages) = pages_opt {
+                    ocr_applied = 1;
+                    let (joined_ocr, _) = merge_ocr_pages(&pages);
+                    if !joined_ocr.trim().is_empty() {
+                        let source_ext = normalize_ext(&entry.ext);
+                        let merged_raw = match extracted_doc.as_ref() {
+                            Some(prev) if !prev.cleaned_text.trim().is_empty() => {
+                                format!("{}\n\n{}", prev.cleaned_text, joined_ocr)
+                            }
+                            _ => joined_ocr,
+                        };
+                        extracted_doc = Some(build_extracted_document_from_text(
+                            &entry.rel_path,
+                            &source_ext,
+                            merged_raw,
+                            None,
+                            entry.size_bytes,
+                        ));
+                    }
+                }
+            }
+
+            if let Some(doc) = extracted_doc {
+                content_hash = doc.content_hash.clone();
+                if !doc.cleaned_text.is_empty() {
+                    is_text = 1;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO documents(
+                            doc_id, source_path, source_type, title, raw_bytes, clean_bytes, content_hash, summary_cache, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)",
+                        params![
+                            entry.rel_path,
+                            entry.rel_path,
+                            doc.source_type,
+                            doc.title,
+                            doc.raw_bytes as i64,
+                            doc.clean_bytes as i64,
+                            doc.content_hash,
+                            now_iso,
+                        ],
+                    )?;
+                    let chunks = chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
+                    for ch in chunks {
+                        let passage = format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
+                        let vec = self.embedder.encode_int8(&passage);
                         tx.execute(
-                            "INSERT OR REPLACE INTO documents(
-                                doc_id, source_path, source_type, title, raw_bytes, clean_bytes, content_hash, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            "INSERT INTO chunks(doc_id, chunk_index, title, heading_path, text, char_count, token_count)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                             params![
-                                entry.rel_path,
-                                entry.rel_path,
-                                doc.source_type,
-                                doc.title,
-                                doc.raw_bytes as i64,
-                                doc.clean_bytes as i64,
-                                doc.content_hash,
-                                now_iso,
+                                ch.doc_id,
+                                ch.chunk_index as i64,
+                                ch.title,
+                                ch.heading_path,
+                                ch.text,
+                                ch.char_count as i64,
+                                (ch.char_count / 4).max(1) as i64,
                             ],
                         )?;
-                        let chunks = chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
-                        for ch in chunks {
-                            let passage = format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
-                            let vec = self.embedder.encode_int8(&passage);
-                            tx.execute(
-                                "INSERT INTO chunks(doc_id, chunk_index, title, heading_path, text, char_count, token_count)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                                params![
-                                    ch.doc_id,
-                                    ch.chunk_index as i64,
-                                    ch.title,
-                                    ch.heading_path,
-                                    ch.text,
-                                    ch.char_count as i64,
-                                    (ch.char_count / 4).max(1) as i64,
-                                ],
-                            )?;
-                            let chunk_id = tx.last_insert_rowid();
-                            tx.execute(
-                                "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?1, vec_int8(?2))",
-                                params![chunk_id, int8_to_bytes(&vec)],
-                            )?;
-                        }
-                        if !existing_sketches.contains(&doc.content_hash) {
-                            let sketch =
-                                dedup::build_cached_sketch(&doc.content_hash, &doc.cleaned_text);
-                            tx.execute(
-                                "INSERT OR REPLACE INTO dedup_sketches(
-                                    content_hash, normalized_hash, word_count, minhash_u32, anchors_json, normalized_text
-                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                params![
-                                    sketch.content_hash,
-                                    sketch.normalized_hash,
-                                    sketch.word_count as i64,
-                                    sketch.minhash_u32,
-                                    dedup::serialize_anchors(&sketch.anchors),
-                                    sketch.normalized_text,
-                                ],
-                            )?;
-                            existing_sketches.insert(doc.content_hash);
-                        }
+                        let chunk_id = tx.last_insert_rowid();
+                        tx.execute(
+                            "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?1, vec_int8(?2))",
+                            params![chunk_id, int8_to_bytes(&vec)],
+                        )?;
+                    }
+                    if !existing_sketches.contains(&doc.content_hash) {
+                        let sketch = dedup::build_cached_sketch(&doc.content_hash, &doc.cleaned_text);
+                        tx.execute(
+                            "INSERT OR REPLACE INTO dedup_sketches(
+                                content_hash, normalized_hash, word_count, minhash_u32, anchors_json, normalized_text
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                sketch.content_hash,
+                                sketch.normalized_hash,
+                                sketch.word_count as i64,
+                                sketch.minhash_u32,
+                                dedup::serialize_anchors(&sketch.anchors),
+                                sketch.normalized_text,
+                            ],
+                        )?;
+                        existing_sketches.insert(doc.content_hash);
                     }
                 }
             }
@@ -573,8 +848,11 @@ impl IndexStore {
                     volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
                     blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
                     is_text_indexed, ocr_applied, indexed_at
-                 ) VALUES (0, 0, 0, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, 0, ?9)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14)",
                 params![
+                    entry.volume_serial as i64,
+                    entry.mft_file_id as i64,
+                    entry.parent_file_id as i64,
                     entry.rel_path,
                     entry.size_bytes as i64,
                     entry.mtime_ns,
@@ -582,7 +860,9 @@ impl IndexStore {
                     hashes.sha256,
                     content_hash,
                     entry.ext,
+                    i64::from(entry.is_reparse_point),
                     is_text,
+                    ocr_applied,
                     now_iso,
                 ],
             )?;
@@ -612,15 +892,217 @@ impl IndexStore {
             .unwrap_or(0.0);
 
         Ok(ScanMetrics {
-            total_files: walk.entries.len(),
+            scan_mode: tier1.scan_mode,
+            total_files: tier1.entries.len(),
             indexed_new_or_changed: changed,
             unchanged_skipped: unchanged,
             removed_files: removed,
-            skipped_lock_files: walk.skipped_lock_files,
-            skipped_reparse_points: walk.skipped_reparse_points,
-            skipped_unsafe_names: walk.skipped_unsafe_names,
+            excluded_files: tier1.excluded_files,
+            ocr_pages_run,
+            ocr_cache_hits,
+            skipped_lock_files: tier1.skipped_lock_files,
+            skipped_reparse_points: tier1.skipped_reparse_points,
+            skipped_unsafe_names: tier1.skipped_unsafe_names,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             db_size_kb,
+            fallback_note: tier1.fallback_note,
+        })
+    }
+
+    pub fn build_drive_map(
+        &self,
+        subpath: &str,
+        top_n: usize,
+        opts: &RefreshOptions,
+    ) -> Result<DriveMapSummary, IndexError> {
+        let t0 = Instant::now();
+        let policy = if opts.include_excluded {
+            ExclusionPolicy::include_everything()
+        } else {
+            ExclusionPolicy::default()
+        };
+        let scanner = MftUsnScanner {
+            max_threads: opts.max_worker_threads.clamp(1, 4),
+            policy,
+            ..MftUsnScanner::default()
+        };
+        let tier1 = scanner.scan_subpath_with_fallback(&self.root, subpath, opts.use_turbo_ntfs)?;
+        let mut total_bytes = 0u64;
+        let mut excluded_bytes = 0u64;
+        let mut doc_files = 0usize;
+        for e in &tier1.entries {
+            total_bytes = total_bytes.saturating_add(e.size_bytes);
+            if e.is_excluded {
+                excluded_bytes = excluded_bytes.saturating_add(e.size_bytes);
+            } else {
+                let clean = e.ext.trim_start_matches('.').to_ascii_lowercase();
+                if ALLOWED_DOCUMENT_EXTENSIONS.contains(&clean.as_str()) {
+                    doc_files += 1;
+                }
+            }
+        }
+        let folders = compute_drive_map(&tier1.entries, top_n);
+        Ok(DriveMapSummary {
+            scan_mode: tier1.scan_mode,
+            total_files: tier1.entries.len(),
+            total_bytes,
+            excluded_files: tier1.excluded_files,
+            excluded_bytes,
+            doc_files,
+            folders,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            fallback_note: tier1.fallback_note,
+        })
+    }
+
+    pub fn get_or_compute_summary(
+        &self,
+        rel_path: &str,
+        max_sentences: usize,
+    ) -> Result<SummaryResult, IndexError> {
+        let t0 = Instant::now();
+        let limit = max_sentences.clamp(1, 7);
+        let (norm_rel, abs_path) =
+            safe_resolve_under_root(&self.root, rel_path, ResolveOptions::default())?;
+
+        #[derive(Serialize, Deserialize)]
+        struct CachedSummaryPayload {
+            max_sentences: usize,
+            sentences: Vec<String>,
+        }
+
+        let conn = self.open_connection()?;
+        let cached_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT title, summary_cache FROM documents WHERE doc_id = ?1",
+                params![norm_rel],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+
+        if let Some((_, ref cache_str)) = cached_row {
+            if !cache_str.is_empty() {
+                if let Ok(payload) = serde_json::from_str::<CachedSummaryPayload>(cache_str) {
+                    if payload.max_sentences == limit && !payload.sentences.is_empty() {
+                        return Ok(SummaryResult {
+                            rel_path: norm_rel,
+                            sentences: payload.sentences,
+                            cached: true,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        });
+                    }
+                }
+            }
+        }
+
+        let (title, full_text) = if let Some((doc_title, _)) = cached_row {
+            let mut stmt = conn.prepare(
+                "SELECT text FROM chunks WHERE doc_id = ?1 ORDER BY chunk_index ASC",
+            )?;
+            let parts: Vec<String> = stmt
+                .query_map(params![norm_rel], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            (doc_title, parts.join("\n"))
+        } else {
+            let ext = abs_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(normalize_ext)
+                .unwrap_or_default();
+            let doc = extract_document(&abs_path, &norm_rel).ok();
+            let mut text = doc
+                .as_ref()
+                .map(|d| d.cleaned_text.clone())
+                .unwrap_or_default();
+            let mut title = doc
+                .as_ref()
+                .map(|d| d.title.clone())
+                .unwrap_or_else(|| norm_rel.clone());
+            if needs_ocr_fallback(&text) && is_ocr_candidate_extension(&ext) {
+                let hashes = compute_file_hashes(&abs_path)?;
+                let pages = if let Some(cached) = Self::load_cached_ocr_pages(&conn, &hashes.blake3)? {
+                    cached
+                } else if let Ok(prov) = WinRtOcrProvider::new() {
+                    let p = prov.ocr_file_pages(&abs_path, 5).unwrap_or_default();
+                    let _ = Self::save_cached_ocr_pages(&conn, &hashes.blake3, &p, &now_utc_iso());
+                    p
+                } else {
+                    Vec::new()
+                };
+                let (ocr_txt, _) = merge_ocr_pages(&pages);
+                if !ocr_txt.trim().is_empty() {
+                    let ocr_doc = build_extracted_document_from_text(
+                        &norm_rel,
+                        &ext,
+                        ocr_txt,
+                        None,
+                        hashes.size_bytes,
+                    );
+                    title = ocr_doc.title;
+                    text = ocr_doc.cleaned_text;
+                }
+            }
+            (title, text)
+        };
+
+        let sentences = summarize_text(&title, &full_text, limit);
+        if !sentences.is_empty() {
+            let payload = CachedSummaryPayload {
+                max_sentences: limit,
+                sentences: sentences.clone(),
+            };
+            if let Ok(json_str) = serde_json::to_string(&payload) {
+                let _ = conn.execute(
+                    "UPDATE documents SET summary_cache = ?1 WHERE doc_id = ?2",
+                    params![json_str, norm_rel],
+                );
+            }
+        }
+
+        Ok(SummaryResult {
+            rel_path: norm_rel,
+            sentences,
+            cached: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn inspect_ocr(
+        &self,
+        rel_path: &str,
+        max_pages: usize,
+    ) -> Result<OcrInspectResult, IndexError> {
+        let t0 = Instant::now();
+        let (norm_rel, abs_path) =
+            safe_resolve_under_root(&self.root, rel_path, ResolveOptions::default())?;
+        let hashes = compute_file_hashes(&abs_path)?;
+        let conn = self.open_connection()?;
+        let (pages, cached) = if let Some(hit) = Self::load_cached_ocr_pages(&conn, &hashes.blake3)? {
+            (hit, true)
+        } else {
+            let prov = WinRtOcrProvider::new()
+                .map_err(|e| IndexError::Io(std::io::Error::other(e.to_string())))?;
+            let fresh = prov
+                .ocr_file_pages(&abs_path, max_pages.clamp(1, 20))
+                .map_err(|e| IndexError::Io(std::io::Error::other(e.to_string())))?;
+            Self::save_cached_ocr_pages(&conn, &hashes.blake3, &fresh, &now_utc_iso())?;
+            (fresh, false)
+        };
+        let lang = pages
+            .first()
+            .map(|p| p.lang.clone())
+            .unwrap_or_else(|| "none".to_string());
+        let page_count = pages.len();
+        let (text, boxes) = merge_ocr_pages(&pages);
+        Ok(OcrInspectResult {
+            rel_path: norm_rel,
+            blake3_hash: hashes.blake3,
+            text,
+            boxes,
+            lang,
+            page_count,
+            cached,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
 
@@ -637,14 +1119,22 @@ impl IndexStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| format!(".{}", s.trim_start_matches('.').to_ascii_lowercase()));
-        let min_mtime = query
-            .date_from
-            .as_deref()
-            .and_then(|d| iso_date_to_epoch_ns(d, false));
-        let max_mtime = query
-            .date_to
-            .as_deref()
-            .and_then(|d| iso_date_to_epoch_ns(d, true));
+        let min_mtime = match query.date_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => Some(iso_date_to_epoch_ns(d, false).ok_or_else(|| {
+                IndexError::InvalidArgument(format!(
+                    "invalid --date-from {d:?} (expected YYYY-MM-DD)"
+                ))
+            })?),
+            None => None,
+        };
+        let max_mtime = match query.date_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => Some(iso_date_to_epoch_ns(d, true).ok_or_else(|| {
+                IndexError::InvalidArgument(format!(
+                    "invalid --date-to {d:?} (expected YYYY-MM-DD)"
+                ))
+            })?),
+            None => None,
+        };
 
         let matches_meta = |ext: &str, mtime_ns: i64| -> bool {
             if let Some(ref want_ext) = ext_filter {
@@ -884,10 +1374,20 @@ impl IndexStore {
         };
         let conn = self.open_read_connection()?;
         let mut inv_stmt = conn.prepare(
-            "SELECT rel_path, content_hash FROM files_inventory ORDER BY rel_path ASC",
+            "SELECT f.rel_path, f.content_hash, COALESCE(o.word_boxes_json, '')
+             FROM files_inventory f
+             LEFT JOIN ocr_cache o ON o.blake3_hash = f.blake3 AND o.page_index = 0
+             WHERE f.is_excluded = 0
+             ORDER BY f.rel_path ASC",
         )?;
-        let inv_rows: Vec<(String, String)> = inv_stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        let inv_rows: Vec<(String, String, String)> = inv_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut chunk_stmt = conn.prepare(
@@ -903,7 +1403,7 @@ impl IndexStore {
         }
 
         let mut out = Vec::new();
-        for (rel, content_hash) in inv_rows {
+        for (rel, content_hash, boxes_json) in inv_rows {
             if !prefix.is_empty() && rel != norm && !rel.starts_with(&prefix) {
                 continue;
             }
@@ -911,13 +1411,57 @@ impl IndexStore {
                 .remove(&rel)
                 .map(|parts| parts.join("\n"))
                 .unwrap_or_default();
+            let ocr_boxes: Vec<OcrWordBox> = if boxes_json.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&boxes_json).unwrap_or_default()
+            };
             out.push(IndexedDocumentText {
                 rel_path: rel,
                 content_hash,
                 text,
+                ocr_boxes,
             });
         }
         Ok(out)
+    }
+
+    pub fn get_indexed_document(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<IndexedDocumentText>, IndexError> {
+        let (norm, _) = safe_resolve_under_root(&self.root, rel_path, ResolveOptions::default())?;
+        let conn = self.open_read_connection()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT f.content_hash, COALESCE(o.word_boxes_json, '')
+                 FROM files_inventory f
+                 LEFT JOIN ocr_cache o ON o.blake3_hash = f.blake3 AND o.page_index = 0
+                 WHERE f.rel_path = ?1",
+                params![norm],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((content_hash, boxes_json)) = row else {
+            return Ok(None);
+        };
+        let mut chunk_stmt =
+            conn.prepare("SELECT text FROM chunks WHERE doc_id = ?1 ORDER BY chunk_index ASC")?;
+        let parts: Vec<String> = chunk_stmt
+            .query_map(params![norm], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let text = parts.join("\n");
+        let ocr_boxes: Vec<OcrWordBox> = if boxes_json.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&boxes_json).unwrap_or_default()
+        };
+        Ok(Some(IndexedDocumentText {
+            rel_path: norm,
+            content_hash,
+            text,
+            ocr_boxes,
+        }))
     }
 
     pub fn load_dedup_items(&self, subpath: &str) -> Result<Vec<DedupItem>, IndexError> {
@@ -962,16 +1506,34 @@ impl IndexStore {
             })
         };
 
+        let is_system_metadata_file = |rel: &str| -> bool {
+            let base = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            base.is_empty()
+                || base == "desktop.ini"
+                || base == "thumbs.db"
+                || base == ".ds_store"
+                || base.starts_with("~$")
+                || base.ends_with(".lnk")
+        };
+
         if norm_sub == "." {
             let mut stmt = conn.prepare(
                 "SELECT f.rel_path, f.size_bytes, f.sha256, f.content_hash,
                         s.normalized_hash, s.word_count, s.minhash_u32, s.anchors_json, s.normalized_text
                  FROM files_inventory f
                  LEFT JOIN dedup_sketches s ON s.content_hash = f.content_hash
+                 WHERE f.is_excluded = 0 AND f.sha256 != ''
                  ORDER BY f.rel_path",
             )?;
             for row in stmt.query_map([], map_row)? {
-                items.push(row?);
+                let it = row?;
+                if !is_system_metadata_file(&it.rel_path) {
+                    items.push(it);
+                }
             }
         } else {
             let prefix = format!("{norm_sub}/%");
@@ -980,11 +1542,14 @@ impl IndexStore {
                         s.normalized_hash, s.word_count, s.minhash_u32, s.anchors_json, s.normalized_text
                  FROM files_inventory f
                  LEFT JOIN dedup_sketches s ON s.content_hash = f.content_hash
-                 WHERE f.rel_path = ?1 OR f.rel_path LIKE ?2
+                 WHERE f.is_excluded = 0 AND f.sha256 != '' AND (f.rel_path = ?1 OR f.rel_path LIKE ?2)
                  ORDER BY f.rel_path",
             )?;
             for row in stmt.query_map(params![norm_sub, prefix], map_row)? {
-                items.push(row?);
+                let it = row?;
+                if !is_system_metadata_file(&it.rel_path) {
+                    items.push(it);
+                }
             }
         }
         drop(conn);

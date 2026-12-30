@@ -10,8 +10,8 @@ use sbup_contracts::{
 };
 use sbup_extract::{ExtractError, extract_document};
 use sbup_index::{
-    CandidateSlots, DedupReport, IndexError, IndexLocation, IndexStore, ScanMetrics,
-    SearchResponse,
+    CandidateSlots, DedupReport, DriveMapSummary, IndexError, IndexLocation, IndexStore,
+    OcrInspectResult, RefreshOptions, ScanMetrics, SearchResponse, SummaryResult,
 };
 use sbup_journal::{
     ExecutionReceipt, JournalEntryView, JournalError, ManifestSummaryView, UndoJournalManager,
@@ -27,7 +27,7 @@ use sbup_router::{
     PersonalTrainConfig, PersonalTrainReport, PersonalTrainingSample, RouterError, SortPreviewRow,
     current_utc_year, default_personal_model_dir, discover_default_router_v2_dir,
     export_dry_run_csv, has_sufficient_text, insert_routing_feedback_row,
-    is_sortable_document_path, parent_folder_of_rel,
+    is_sortable_document_path, ocr_boxes_to_paragraphs, parent_folder_of_rel,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -274,8 +274,55 @@ impl SbupEngine {
         self.journal.as_ref().ok_or(EngineError::NoRoot)
     }
 
+    pub fn default_refresh_options(&self) -> RefreshOptions {
+        RefreshOptions {
+            use_turbo_ntfs: self.prefs.turbo_ntfs_enabled,
+            ocr_enabled: self.prefs.ocr_enabled,
+            include_excluded: false,
+            tier1_only: false,
+            max_worker_threads: self.prefs.max_worker_threads.clamp(1, 4),
+            max_ocr_pages: 5,
+        }
+    }
+
     pub fn refresh_index(&self, subpath: &str) -> Result<ScanMetrics, EngineError> {
-        Ok(self.index()?.refresh_index(subpath)?)
+        let opts = self.default_refresh_options();
+        Ok(self.index()?.refresh_index_with_options(subpath, &opts)?)
+    }
+
+    pub fn refresh_index_with_options(
+        &self,
+        subpath: &str,
+        opts: &RefreshOptions,
+    ) -> Result<ScanMetrics, EngineError> {
+        Ok(self.index()?.refresh_index_with_options(subpath, opts)?)
+    }
+
+    pub fn drive_map(
+        &self,
+        subpath: &str,
+        top_n: usize,
+        opts: &RefreshOptions,
+    ) -> Result<DriveMapSummary, EngineError> {
+        Ok(self.index()?.build_drive_map(subpath, top_n, opts)?)
+    }
+
+    pub fn summarize_file(
+        &self,
+        rel_path: &str,
+        max_sentences: usize,
+    ) -> Result<SummaryResult, EngineError> {
+        Ok(self
+            .index()?
+            .get_or_compute_summary(rel_path, max_sentences)?)
+    }
+
+    pub fn inspect_ocr(
+        &self,
+        rel_path: &str,
+        max_pages: usize,
+    ) -> Result<OcrInspectResult, EngineError> {
+        Ok(self.index()?.inspect_ocr(rel_path, max_pages)?)
     }
 
     pub fn search_files(&self, query: &SearchQuery) -> Result<SearchResponse, EngineError> {
@@ -574,7 +621,8 @@ impl SbupEngine {
             .ok_or(EngineError::NoRoot)?;
         let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
 
-        store.refresh_index(".")?;
+        let refresh_opts = self.default_refresh_options();
+        store.refresh_index_with_options(".", &refresh_opts)?;
         let docs = store.list_indexed_documents(".")?;
         let mut samples = Vec::new();
         let mut background = Vec::new();
@@ -583,14 +631,19 @@ impl SbupEngine {
             if !ok_text {
                 continue;
             }
+            let (paragraphs, boxes) = if d.ocr_boxes.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                ocr_boxes_to_paragraphs(&d.ocr_boxes)
+            };
             if let Some(folder) = parent_folder_of_rel(&d.rel_path) {
                 samples.push(PersonalTrainingSample {
                     folder,
                     rel_path: d.rel_path,
                     content_hash: d.content_hash,
                     text: d.text,
-                    paragraphs: Vec::new(),
-                    boxes: Vec::new(),
+                    paragraphs,
+                    boxes,
                 });
             } else {
                 background.push(PersonalTrainingSample {
@@ -598,8 +651,8 @@ impl SbupEngine {
                     rel_path: d.rel_path,
                     content_hash: d.content_hash,
                     text: d.text,
-                    paragraphs: Vec::new(),
-                    boxes: Vec::new(),
+                    paragraphs,
+                    boxes,
                 });
             }
         }
@@ -624,7 +677,8 @@ impl SbupEngine {
         let journal = self.journal()?;
         let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
 
-        store.refresh_index(subpath)?;
+        let refresh_opts = self.default_refresh_options();
+        store.refresh_index_with_options(subpath, &refresh_opts)?;
         let docs = store.list_indexed_documents(subpath)?;
         let all_existing: HashSet<String> = store.list_inventory_paths(".")?.into_iter().collect();
 
@@ -645,7 +699,18 @@ impl SbupEngine {
                     skipped_non_doc_count += 1;
                     continue;
                 }
-                let row = guard.route_document(&d.rel_path, &d.content_hash, &d.text, None, None)?;
+                let row = if d.ocr_boxes.is_empty() {
+                    guard.route_document(&d.rel_path, &d.content_hash, &d.text, None, None)?
+                } else {
+                    let (paras, boxes) = ocr_boxes_to_paragraphs(&d.ocr_boxes);
+                    guard.route_document(
+                        &d.rel_path,
+                        &d.content_hash,
+                        &d.text,
+                        Some(&paras),
+                        Some(&boxes),
+                    )?
+                };
                 rows.push(row);
             }
             if prev_keep != opts.keep_original_names {
@@ -751,30 +816,51 @@ impl SbupEngine {
         let (norm_rel, abs_path) =
             safe_resolve_under_root(store.root(), rel_path, ResolveOptions::default())?;
         let norm_chosen = validate_relative_path(chosen_folder, ResolveOptions::default())?;
-        let doc = extract_document(&abs_path, &norm_rel)?;
+
+        let indexed_opt = match store.get_indexed_document(&norm_rel)? {
+            Some(found) => Some(found),
+            None => {
+                let refresh_opts = self.default_refresh_options();
+                let _ = store.refresh_index_with_options(&norm_rel, &refresh_opts);
+                store.get_indexed_document(&norm_rel)?
+            }
+        };
+        let (content_hash, text, ocr_boxes) = if let Some(doc) = indexed_opt {
+            (doc.content_hash, doc.text, doc.ocr_boxes)
+        } else {
+            let doc = extract_document(&abs_path, &norm_rel)?;
+            (doc.content_hash, doc.cleaned_text, Vec::new())
+        };
+        let (paras_vec, boxes_vec) = if ocr_boxes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            ocr_boxes_to_paragraphs(&ocr_boxes)
+        };
+        let paras_opt = (!paras_vec.is_empty()).then_some(paras_vec.as_slice());
+        let boxes_opt = (!boxes_vec.is_empty()).then_some(boxes_vec.as_slice());
 
         let mut guard = router_lock
             .lock()
             .map_err(|_| EngineError::InvalidArgument("router lock poisoned".to_string()))?;
         let current_pred = guard
-            .route_document(&norm_rel, &doc.content_hash, &doc.cleaned_text, None, None)?
+            .route_document(&norm_rel, &content_hash, &text, paras_opt, boxes_opt)?
             .plan
             .target_folder;
 
         insert_routing_feedback_row(
             store.db_path(),
             &norm_rel,
-            &doc.content_hash,
+            &content_hash,
             &current_pred,
             &norm_chosen,
             source,
         )?;
         let update_ms = guard.personal_mut().apply_feedback_update(
             &norm_rel,
-            &doc.content_hash,
-            &doc.cleaned_text,
-            None,
-            None,
+            &content_hash,
+            &text,
+            paras_opt,
+            boxes_opt,
             &current_pred,
             &norm_chosen,
             source,
@@ -880,11 +966,16 @@ impl SbupEngine {
 
     pub fn handle_command(&mut self, cmd: EngineCommand) -> EngineEvent {
         match cmd {
-            EngineCommand::ScanRoot { root, .. } => {
+            EngineCommand::ScanRoot {
+                root,
+                use_turbo_ntfs,
+            } => {
+                let mut prefs = self.prefs.clone();
+                prefs.turbo_ntfs_enabled = use_turbo_ntfs;
                 match Self::open_with_models(
                     &root,
                     IndexLocation::InsideRoot,
-                    self.prefs.clone(),
+                    prefs,
                     self.svd_dir.as_deref(),
                     self.router_v2_dir.as_deref(),
                 ) {
@@ -893,10 +984,12 @@ impl SbupEngine {
                         self.journal = opened.journal;
                         self.personal_model_dir = opened.personal_model_dir;
                         self.router = opened.router;
-                        match self.refresh_index(".") {
+                        let mut opts = self.default_refresh_options();
+                        opts.use_turbo_ntfs = use_turbo_ntfs;
+                        match self.refresh_index_with_options(".", &opts) {
                             Ok(m) => EngineEvent::ScanProgress {
                                 files_seen: m.total_files,
-                                mode: "win32_parallel".to_string(),
+                                mode: m.scan_mode,
                                 elapsed_ms: m.elapsed_ms,
                             },
                             Err(e) => EngineEvent::Error(e.to_string()),
@@ -1002,6 +1095,13 @@ impl SbupEngine {
                     Err(e) => EngineEvent::Error(e.to_string()),
                 }
             }
+            EngineCommand::SummarizeFile { rel_path } => match self.summarize_file(&rel_path, 4) {
+                Ok(res) => EngineEvent::FileSummary {
+                    rel_path: res.rel_path,
+                    sentences: res.sentences,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
             EngineCommand::RecordFeedback {
                 rel_path,
                 chosen_folder,
@@ -1013,7 +1113,6 @@ impl SbupEngine {
                 },
                 Err(e) => EngineEvent::Error(e.to_string()),
             },
-            _ => EngineEvent::Error("command scheduled for Sprint 3-4".to_string()),
         }
     }
 }

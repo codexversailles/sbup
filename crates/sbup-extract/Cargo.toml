@@ -9,8 +9,21 @@ blake3.workspace = true
 flate2.workspace = true
 regex.workspace = true
 sbup-api = { path = "../sbup-api" }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Data_Pdf",
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

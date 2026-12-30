@@ -482,6 +482,7 @@ pub struct RoutePlanInput<'a> {
     pub min_alpha_chars: usize,
     pub max_year: i32,
     pub keep_original_names: bool,
+    pub allow_empty_text: bool,
 }
 
 fn base_category_slug(cat: BaseCategory) -> &'static str {
@@ -528,15 +529,19 @@ fn preserve_safe_original_filename(old_path: &str, ext: &str) -> Result<String, 
         .trim()
         .trim_end_matches(|c: char| c == '.' || c == ' ');
     let candidate = format!("{cleaned_stem}.{ext}");
-    let fits_schema = candidate.len() <= 125
+    let fits_schema = candidate.chars().count() <= 125
         && candidate
             .chars()
             .next()
-            .map(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.is_alphanumeric())
             .unwrap_or(false)
-        && candidate
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-'));
+        && candidate.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '_' | '.' | '-' | '(' | ')' | ',' | '\'' | '&' | '+' | '[' | ']' | '@' | '#'
+                )
+        });
     if fits_schema && validate_relative_path(&candidate, ResolveOptions::default()).is_ok() {
         Ok(candidate)
     } else {
@@ -554,7 +559,7 @@ pub fn build_route_plan(input: RoutePlanInput<'_>) -> Result<RoutePlanV2, Router
         .and_then(|s| s.to_str())
         .unwrap_or("document");
 
-    if !ok_text {
+    if !ok_text && !input.allow_empty_text {
         let safe_name = if input.keep_original_names {
             preserve_safe_original_filename(input.old_path, &ext)?
         } else {

@@ -75,7 +75,7 @@
     },
     "suggested_filename": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9 _.-]{1,120}\\.(pdf|docx|xlsx|pptx|txt|md|csv|eml|png|jpg|jpeg|webp|tiff)$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 _.-]{1,120}\\.(pdf|docx|xlsx|pptx|txt|md|csv|eml|png|jpg|jpeg|webp|tif|tiff|bmp)$"
     },
     "confidence": {
       "type": "number",

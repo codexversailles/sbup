@@ -481,7 +481,7 @@ pub fn detect_duplicates(items: &[DedupItem], rules: &DedupRules) -> DedupReport
 
     let mut size_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     for (idx, it) in items.iter().enumerate() {
-        if it.size_bytes > 0 {
+        if it.size_bytes > 0 && !it.sha256.is_empty() {
             size_buckets.entry(it.size_bytes).or_default().push(idx);
         }
     }

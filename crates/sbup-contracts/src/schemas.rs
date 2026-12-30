@@ -86,7 +86,8 @@ pub struct RoutePlanV2 {
 }
 
 pub const ALLOWED_DOCUMENT_EXTENSIONS: &[&str] = &[
-    "pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "eml", "png", "jpg", "jpeg", "webp", "tiff",
+    "pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "eml", "png", "jpg", "jpeg", "webp", "tif",
+    "tiff", "bmp",
 ];
 
 pub fn is_valid_file_slot(slot: &str) -> bool {

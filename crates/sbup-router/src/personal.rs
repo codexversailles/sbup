@@ -640,7 +640,11 @@ impl PersonalFolderRouter {
                     / (sims.len() as f32);
                 let sd = var.sqrt();
                 proto_mean_cos[c] = mu.clamp(0.35, 0.95);
-                min_cos_floor[c] = (mu - 1.5 * sd).clamp(0.30, 0.44);
+                if sims.len() <= 3 {
+                    min_cos_floor[c] = (mu - 1.5 * sd.max(0.08)).clamp(0.28, 0.38);
+                } else {
+                    min_cos_floor[c] = (mu - 1.5 * sd).clamp(0.30, 0.44);
+                }
             }
         }
 
