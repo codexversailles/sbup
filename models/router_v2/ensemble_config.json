@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0.0",
+  "schema_version": "2.1.0",
   "fine_classes": [
     "invoice",
     "budget",
@@ -42,11 +42,11 @@
     6,
     7
   ],
-  "linear_weight": 0.84,
-  "encoder_weight": 0.16,
-  "linear_temperature": 0.9778024200600124,
-  "encoder_temperature": 0.9922398480794217,
-  "ensemble_temperature": 0.9331835186537121,
+  "linear_weight": 1.0,
+  "encoder_weight": 0.0,
+  "linear_temperature": 0.9825842435475497,
+  "encoder_temperature": 1.0,
+  "ensemble_temperature": 0.9825842435475497,
   "confidence_threshold": 0.7,
   "min_alpha_chars": 40
 }

@@ -577,26 +577,36 @@ impl SbupEngine {
         store.refresh_index(".")?;
         let docs = store.list_indexed_documents(".")?;
         let mut samples = Vec::new();
+        let mut background = Vec::new();
         for d in docs {
-            let Some(folder) = parent_folder_of_rel(&d.rel_path) else {
-                continue;
-            };
             let (ok_text, _) = has_sufficient_text(&d.text, 40);
             if !ok_text {
                 continue;
             }
-            samples.push(PersonalTrainingSample {
-                folder,
-                rel_path: d.rel_path,
-                content_hash: d.content_hash,
-                text: d.text,
-                paragraphs: Vec::new(),
-                boxes: Vec::new(),
-            });
+            if let Some(folder) = parent_folder_of_rel(&d.rel_path) {
+                samples.push(PersonalTrainingSample {
+                    folder,
+                    rel_path: d.rel_path,
+                    content_hash: d.content_hash,
+                    text: d.text,
+                    paragraphs: Vec::new(),
+                    boxes: Vec::new(),
+                });
+            } else {
+                background.push(PersonalTrainingSample {
+                    folder: String::new(),
+                    rel_path: d.rel_path,
+                    content_hash: d.content_hash,
+                    text: d.text,
+                    paragraphs: Vec::new(),
+                    boxes: Vec::new(),
+                });
+            }
         }
 
         let cfg = config.unwrap_or_default();
-        let (personal, mut report) = PersonalFolderRouter::train_from_samples(&samples, &cfg)?;
+        let (personal, mut report) =
+            PersonalFolderRouter::train_from_samples_with_background(&samples, &background, &cfg)?;
         let artifact_bytes = personal.save_artifacts(personal_dir)?;
         report.artifact_bytes = artifact_bytes;
         if let Ok(mut guard) = router_lock.lock() {

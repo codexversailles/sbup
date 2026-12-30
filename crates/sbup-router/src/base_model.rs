@@ -796,6 +796,37 @@ impl BaseModernRouter {
         self.encoder.is_some()
     }
 
+    pub fn predict_with_path(
+        &self,
+        old_path: &str,
+        text: &str,
+        paragraphs: Option<&[String]>,
+        boxes: Option<&[[f32; 4]]>,
+    ) -> Result<BasePrediction, RouterError> {
+        let mut pred = self.predict(text, paragraphs, boxes)?;
+        let prior = filename_and_extension_prior(old_path, self.linear.base_classes());
+        if prior.iter().all(|&v| v.abs() < 1e-6) {
+            return Ok(pred);
+        }
+        let mut adj_logits = Vec::with_capacity(pred.probs.len());
+        for (i, &p) in pred.probs.iter().enumerate() {
+            adj_logits.push((p.max(1e-6)).ln() + prior[i]);
+        }
+        let adj_probs = softmax_with_temp(&adj_logits, 1.0);
+        let mut best_base = 0usize;
+        let mut best_prob = -1.0f32;
+        for (i, &p) in adj_probs.iter().enumerate() {
+            if p > best_prob {
+                best_prob = p;
+                best_base = i;
+            }
+        }
+        pred.category = self.linear.base_classes()[best_base];
+        pred.confidence = best_prob.clamp(0.0, 1.0);
+        pred.probs = adj_probs;
+        Ok(pred)
+    }
+
     pub fn predict(
         &self,
         text: &str,
@@ -865,4 +896,124 @@ impl BaseModernRouter {
             encoder_logits: enc_logits,
         })
     }
+}
+
+fn filename_and_extension_prior(old_path: &str, base_classes: &[BaseCategory]) -> Vec<f32> {
+    let mut prior = vec![0.0f32; base_classes.len()];
+    if old_path.is_empty() {
+        return prior;
+    }
+    let fname = Path::new(old_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ext = Path::new(old_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let norm_name = format!(
+        " {} ",
+        fname
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+    );
+    let add = |prior: &mut [f32], cat: BaseCategory, boost: f32| {
+        if let Some(idx) = base_classes.iter().position(|&c| c == cat) {
+            prior[idx] += boost;
+        }
+    };
+
+    if norm_name.contains(" bio data ")
+        || norm_name.contains(" biodata ")
+        || norm_name.contains(" biotdata ")
+        || norm_name.contains(" pds ")
+        || norm_name.contains(" pbd ")
+        || norm_name.contains(" personal data sheet ")
+        || norm_name.contains(" resume ")
+        || norm_name.contains(" cv ")
+        || norm_name.contains(" curriculum vitae ")
+    {
+        add(&mut prior, BaseCategory::ResumesProfiles, 2.2);
+    }
+    if norm_name.contains(" request letter ")
+        || norm_name.contains(" acceptance letter ")
+        || norm_name.contains(" transmittal ")
+        || norm_name.contains(" memo ")
+        || norm_name.contains(" memorandum ")
+        || norm_name.contains(" excuse ")
+        || norm_name.contains(" exemption ")
+        || norm_name.contains(" minutes ")
+    {
+        add(&mut prior, BaseCategory::LettersMemos, 1.8);
+    }
+    if norm_name.contains(" capstone ")
+        || norm_name.contains(" thesis ")
+        || norm_name.contains(" final paper ")
+        || norm_name.contains(" concept paper ")
+        || norm_name.contains(" course handout ")
+        || norm_name.contains(" handout ")
+        || norm_name.contains(" syllabus ")
+        || norm_name.contains(" chapter ")
+        || norm_name.contains(" counter argument ")
+        || norm_name.contains(" research ")
+        || norm_name.contains(" lab report ")
+        || norm_name.contains(" assignment ")
+        || norm_name.contains(" reviewer ")
+    {
+        add(&mut prior, BaseCategory::ReportsAcademic, 2.0);
+    }
+    if norm_name.contains(" invoice ")
+        || norm_name.contains(" receipt ")
+        || norm_name.contains(" budget ")
+        || norm_name.contains(" payroll ")
+        || norm_name.contains(" ledger ")
+        || norm_name.contains(" material list ")
+        || norm_name.contains(" expense ")
+        || norm_name.contains(" quotation ")
+        || ext == "csv"
+        || ext == "xlsx"
+    {
+        add(&mut prior, BaseCategory::FinanceReceipts, 1.6);
+    }
+    if norm_name.contains(" application ")
+        || norm_name.contains(" accreditation ")
+        || norm_name.contains(" questionnaire ")
+        || norm_name.contains(" survey ")
+        || norm_name.contains(" checklist ")
+        || norm_name.contains(" registration ")
+        || norm_name.contains(" form ")
+        || norm_name.contains(" cbl ")
+        || norm_name.contains(" list of officers ")
+        || norm_name.contains(" official list ")
+        || norm_name.contains(" plans and targets ")
+    {
+        add(&mut prior, BaseCategory::FormsApplications, 1.6);
+    }
+    if norm_name.contains(" presentation ")
+        || norm_name.contains(" slides ")
+        || norm_name.contains(" copyread ")
+        || norm_name.contains(" copyedited ")
+        || norm_name.contains(" flyer ")
+        || norm_name.contains(" poster ")
+        || norm_name.contains(" news ")
+        || ext == "pptx"
+    {
+        add(&mut prior, BaseCategory::SlidesMedia, 1.7);
+    }
+    if norm_name.contains(" specification ")
+        || norm_name.contains(" manual ")
+        || norm_name.contains(" topology ")
+        || norm_name.contains(" architecture ")
+        || norm_name.contains(" runbook ")
+        || norm_name.contains(" guide ")
+    {
+        add(&mut prior, BaseCategory::SpecsManuals, 1.6);
+    }
+    if ext == "eml" {
+        add(&mut prior, BaseCategory::EmailsMessages, 2.2);
+    }
+    prior
 }

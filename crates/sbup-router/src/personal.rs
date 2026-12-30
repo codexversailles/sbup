@@ -65,9 +65,9 @@ impl Default for PersonalTrainConfig {
         Self {
             min_docs_per_folder: 3,
             max_docs_per_folder: 250,
-            epochs: 16,
+            epochs: 18,
             learning_rate: 0.45,
-            l2_lambda: 1e-4,
+            l2_lambda: 2e-4,
         }
     }
 }
@@ -99,6 +99,10 @@ struct PersonalRouterMeta {
     folders: Vec<String>,
     doc_counts: Vec<u32>,
     bias: Vec<f32>,
+    #[serde(default)]
+    min_cos_floor: Vec<f32>,
+    #[serde(default)]
+    proto_mean_cos: Vec<f32>,
     temperature: f32,
     struct_mean: Vec<f32>,
     struct_std: Vec<f32>,
@@ -126,11 +130,53 @@ fn hash_feature_bucket(namespace: u8, term: &str) -> (usize, f32) {
     (idx, sign)
 }
 
+fn collect_doc_buckets(rel_path: &str, text: &str) -> HashSet<usize> {
+    let mut seen = HashSet::with_capacity(192);
+    let words: Vec<String> = personal_word_re()
+        .find_iter(text)
+        .map(|m| m.as_str().to_lowercase())
+        .collect();
+    for w in &words {
+        seen.insert(hash_feature_bucket(1, w).0);
+    }
+    if words.len() >= 2 {
+        for pair in words.windows(2) {
+            seen.insert(hash_feature_bucket(1, &format!("{} {}", pair[0], pair[1])).0);
+        }
+    }
+    let lower_text = text.to_lowercase();
+    for token in lower_text.split_whitespace().take(320) {
+        let padded: Vec<char> = format!(" {token} ").chars().collect();
+        let lp = padded.len();
+        for n in 3..=5 {
+            if lp >= n {
+                for i in 0..=(lp - n) {
+                    let s: String = padded[i..i + n].iter().collect();
+                    seen.insert(hash_feature_bucket(2, &s).0);
+                }
+            }
+        }
+    }
+    let file_name = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let fn_words: Vec<String> = personal_word_re()
+        .find_iter(file_name)
+        .map(|m| m.as_str().to_lowercase())
+        .collect();
+    for w in &fn_words {
+        seen.insert(hash_feature_bucket(3, w).0);
+    }
+    seen
+}
+
 fn add_l2_normalized_hashed(
     target: &mut HashMap<usize, f32>,
     counts: HashMap<String, u32>,
     namespace: u8,
     group_weight: f32,
+    idf: &[f32],
 ) {
     if counts.is_empty() {
         return;
@@ -139,7 +185,8 @@ fn add_l2_normalized_hashed(
     for (term, cnt) in counts {
         let tf = 1.0f32 + (cnt as f32).ln();
         let (idx, sign) = hash_feature_bucket(namespace, &term);
-        *bucket_vals.entry(idx).or_insert(0.0) += sign * tf;
+        let w_idf = idf.get(idx).copied().unwrap_or(1.0);
+        *bucket_vals.entry(idx).or_insert(0.0) += sign * tf * w_idf;
     }
     let norm = bucket_vals
         .values()
@@ -162,12 +209,13 @@ fn build_sparse_vector(
     boxes: Option<&[[f32; 4]]>,
     struct_mean: &[f32; STRUCT_DIM],
     struct_std: &[f32; STRUCT_DIM],
+    idf: &[f32],
 ) -> SparseSample {
     let mut merged: HashMap<usize, f32> = HashMap::with_capacity(256);
 
     let words: Vec<String> = personal_word_re()
         .find_iter(text)
-        .map(|m| m.as_str().to_ascii_lowercase())
+        .map(|m| m.as_str().to_lowercase())
         .collect();
     let mut w_counts: HashMap<String, u32> = HashMap::new();
     for w in &words {
@@ -178,10 +226,10 @@ fn build_sparse_vector(
             *w_counts.entry(format!("{} {}", pair[0], pair[1])).or_insert(0) += 1;
         }
     }
-    add_l2_normalized_hashed(&mut merged, w_counts, 1, 1.0);
+    add_l2_normalized_hashed(&mut merged, w_counts, 1, 1.0, idf);
 
     let mut c_counts: HashMap<String, u32> = HashMap::new();
-    let lower_text = text.to_ascii_lowercase();
+    let lower_text = text.to_lowercase();
     for token in lower_text.split_whitespace().take(320) {
         let padded: Vec<char> = format!(" {token} ").chars().collect();
         let lp = padded.len();
@@ -194,7 +242,7 @@ fn build_sparse_vector(
             }
         }
     }
-    add_l2_normalized_hashed(&mut merged, c_counts, 2, 0.72);
+    add_l2_normalized_hashed(&mut merged, c_counts, 2, 0.72, idf);
 
     let file_name = Path::new(rel_path)
         .file_stem()
@@ -203,7 +251,7 @@ fn build_sparse_vector(
     let mut fname_counts: HashMap<String, u32> = HashMap::new();
     let fn_words: Vec<String> = personal_word_re()
         .find_iter(file_name)
-        .map(|m| m.as_str().to_ascii_lowercase())
+        .map(|m| m.as_str().to_lowercase())
         .collect();
     for w in &fn_words {
         *fname_counts.entry(w.clone()).or_insert(0) += 1;
@@ -215,7 +263,7 @@ fn build_sparse_vector(
                 .or_insert(0) += 1;
         }
     }
-    add_l2_normalized_hashed(&mut merged, fname_counts, 3, 1.15);
+    add_l2_normalized_hashed(&mut merged, fname_counts, 3, 0.45, idf);
 
     if let Some(ext) = Path::new(rel_path)
         .extension()
@@ -225,17 +273,25 @@ fn build_sparse_vector(
         if !ext.is_empty() {
             let mut ext_counts = HashMap::new();
             ext_counts.insert(format!("__ext_{ext}"), 1);
-            add_l2_normalized_hashed(&mut merged, ext_counts, 4, 0.45);
+            add_l2_normalized_hashed(&mut merged, ext_counts, 4, 0.40, idf);
         }
     }
 
     let raw_struct = extract_structural_features(text, paragraphs, boxes);
     let mut struct_scaled = [0.0f32; STRUCT_DIM];
-    let mut s_norm_sq = 0.0f64;
+    let mut raw_s_norm_sq = 0.0f64;
     for i in 0..STRUCT_DIM {
-        let v = (((raw_struct[i] - struct_mean[i]) / struct_std[i]).clamp(-6.0, 6.0)) * 0.25;
+        let v = ((raw_struct[i] - struct_mean[i]) / struct_std[i]).clamp(-6.0, 6.0);
         struct_scaled[i] = v;
-        s_norm_sq += (v as f64) * (v as f64);
+        raw_s_norm_sq += (v as f64) * (v as f64);
+    }
+    let mut s_norm_sq = 0.0f64;
+    if raw_s_norm_sq > 1e-12 {
+        let scale = 0.25 / (raw_s_norm_sq.sqrt() as f32);
+        for v in &mut struct_scaled {
+            *v *= scale;
+            s_norm_sq += (*v as f64) * (*v as f64);
+        }
     }
 
     let mut pairs: Vec<(usize, f32)> = merged
@@ -293,7 +349,10 @@ pub struct PersonalFolderRouter {
     doc_counts: Vec<u32>,
     weights: Vec<f32>,
     prototypes: Vec<f32>,
+    idf: Vec<f32>,
     bias: Vec<f32>,
+    min_cos_floor: Vec<f32>,
+    proto_mean_cos: Vec<f32>,
     temperature: f32,
     struct_mean: [f32; STRUCT_DIM],
     struct_std: [f32; STRUCT_DIM],
@@ -308,7 +367,10 @@ impl PersonalFolderRouter {
             doc_counts: Vec::new(),
             weights: Vec::new(),
             prototypes: Vec::new(),
+            idf: vec![1.0; PERSONAL_HASH_DIM],
             bias: Vec::new(),
+            min_cos_floor: Vec::new(),
+            proto_mean_cos: Vec::new(),
             temperature: 1.0,
             struct_mean: [0.0; STRUCT_DIM],
             struct_std: [1.0; STRUCT_DIM],
@@ -373,6 +435,14 @@ impl PersonalFolderRouter {
         samples: &[PersonalTrainingSample],
         config: &PersonalTrainConfig,
     ) -> Result<(Self, PersonalTrainReport), RouterError> {
+        Self::train_from_samples_with_background(samples, &[], config)
+    }
+
+    pub fn train_from_samples_with_background(
+        samples: &[PersonalTrainingSample],
+        background_docs: &[PersonalTrainingSample],
+        config: &PersonalTrainConfig,
+    ) -> Result<(Self, PersonalTrainReport), RouterError> {
         let t0 = Instant::now();
         let mut grouped: BTreeMap<String, Vec<&PersonalTrainingSample>> = BTreeMap::new();
         for s in samples {
@@ -420,6 +490,26 @@ impl PersonalFolderRouter {
         let n_docs = flat_samples.len();
         let k = kept_folders.len();
 
+        let mut df = vec![0u32; PERSONAL_HASH_DIM];
+        let total_idf_docs = (n_docs + background_docs.len()).max(1);
+        for (_, d) in &flat_samples {
+            for b in collect_doc_buckets(&d.rel_path, &d.text) {
+                df[b] = df[b].saturating_add(1);
+            }
+        }
+        for d in background_docs {
+            for b in collect_doc_buckets(&d.rel_path, &d.text) {
+                df[b] = df[b].saturating_add(1);
+            }
+        }
+        let idf: Vec<f32> = df
+            .into_iter()
+            .map(|cnt| {
+                let ratio = (1.0 + total_idf_docs as f64) / (1.0 + cnt as f64);
+                (ratio.ln() + 1.0) as f32
+            })
+            .collect();
+
         let mut raw_structs = Vec::with_capacity(n_docs);
         for (_, d) in &flat_samples {
             let p_opt = if d.paragraphs.is_empty() {
@@ -438,7 +528,8 @@ impl PersonalFolderRouter {
         let mut struct_mean = [0.0f32; STRUCT_DIM];
         let mut struct_std = [1.0f32; STRUCT_DIM];
         for i in 0..STRUCT_DIM {
-            let mean = raw_structs.iter().map(|r| r[i] as f64).sum::<f64>() / (n_docs.max(1) as f64);
+            let mean =
+                raw_structs.iter().map(|r| r[i] as f64).sum::<f64>() / (n_docs.max(1) as f64);
             let var = raw_structs
                 .iter()
                 .map(|r| {
@@ -466,7 +557,15 @@ impl PersonalFolderRouter {
             };
             vecs.push((
                 cls_id,
-                build_sparse_vector(&d.rel_path, &d.text, p_opt, b_opt, &struct_mean, &struct_std),
+                build_sparse_vector(
+                    &d.rel_path,
+                    &d.text,
+                    p_opt,
+                    b_opt,
+                    &struct_mean,
+                    &struct_std,
+                    &idf,
+                ),
             ));
         }
 
@@ -474,37 +573,44 @@ impl PersonalFolderRouter {
         for (cls_id, x) in &vecs {
             Self::add_scaled_row(&mut prototypes, *cls_id, x, 1.0);
         }
-        let mut proto_sums = prototypes.clone();
+        let proto_sums = prototypes.clone();
         for c in 0..k {
             Self::normalize_row(&mut prototypes, c);
         }
 
+        let mut cls_loo_sims: Vec<Vec<f32>> = vec![Vec::new(); k];
         let mut loo_correct = 0usize;
-        if k >= 2 {
-            for (cls_id, x) in &vecs {
-                let mut best_c = 0usize;
-                let mut best_sim = f32::NEG_INFINITY;
+        for (cls_id, x) in &vecs {
+            let base = *cls_id * PERSONAL_TOTAL_DIM;
+            let mut sum_sq = 0.0f64;
+            for v in &proto_sums[base..base + PERSONAL_TOTAL_DIM] {
+                sum_sq += (*v as f64) * (*v as f64);
+            }
+            let mut raw_dot = 0.0f64;
+            for (&idx, &val) in x.indices.iter().zip(x.values.iter()) {
+                raw_dot += (proto_sums[base + idx] as f64) * (val as f64);
+            }
+            let sb = base + PERSONAL_HASH_DIM;
+            for i in 0..STRUCT_DIM {
+                raw_dot += (proto_sums[sb + i] as f64) * (x.struct_scaled[i] as f64);
+            }
+            let self_loo = if kept_counts[*cls_id] > 1 {
+                let dot = raw_dot - x.norm_sq as f64;
+                let norm_sq = (sum_sq - 2.0 * raw_dot + x.norm_sq as f64).max(1e-12);
+                (dot / norm_sq.sqrt()) as f32
+            } else {
+                0.5
+            };
+            cls_loo_sims[*cls_id].push(self_loo);
+
+            if k >= 2 {
+                let mut best_c = *cls_id;
+                let mut best_sim = self_loo;
                 for c in 0..k {
-                    let sim = if c == *cls_id {
-                        let base = c * PERSONAL_TOTAL_DIM;
-                        let mut sum_sq = 0.0f64;
-                        for v in &proto_sums[base..base + PERSONAL_TOTAL_DIM] {
-                            sum_sq += (*v as f64) * (*v as f64);
-                        }
-                        let mut raw_dot = 0.0f64;
-                        for (&idx, &val) in x.indices.iter().zip(x.values.iter()) {
-                            raw_dot += (proto_sums[base + idx] as f64) * (val as f64);
-                        }
-                        let sb = base + PERSONAL_HASH_DIM;
-                        for i in 0..STRUCT_DIM {
-                            raw_dot += (proto_sums[sb + i] as f64) * (x.struct_scaled[i] as f64);
-                        }
-                        let dot = raw_dot - x.norm_sq as f64;
-                        let norm_sq = (sum_sq - 2.0 * raw_dot + x.norm_sq as f64).max(1e-12);
-                        (dot / norm_sq.sqrt()) as f32
-                    } else {
-                        Self::dot_row(&prototypes, c, x)
-                    };
+                    if c == *cls_id {
+                        continue;
+                    }
+                    let sim = Self::dot_row(&prototypes, c, x);
                     if sim > best_sim {
                         best_sim = sim;
                         best_c = c;
@@ -513,26 +619,41 @@ impl PersonalFolderRouter {
                 if best_c == *cls_id {
                     loo_correct += 1;
                 }
+            } else {
+                loo_correct += 1;
             }
-        } else {
-            loo_correct = n_docs;
         }
-        let _ = &mut proto_sums;
+
+        let mut min_cos_floor = vec![0.32f32; k];
+        let mut proto_mean_cos = vec![0.55f32; k];
+        for c in 0..k {
+            let sims = &cls_loo_sims[c];
+            if !sims.is_empty() {
+                let mu = sims.iter().copied().sum::<f32>() / (sims.len() as f32);
+                let var = sims
+                    .iter()
+                    .map(|&v| {
+                        let d = v - mu;
+                        d * d
+                    })
+                    .sum::<f32>()
+                    / (sims.len() as f32);
+                let sd = var.sqrt();
+                proto_mean_cos[c] = mu.clamp(0.35, 0.95);
+                min_cos_floor[c] = (mu - 1.5 * sd).clamp(0.30, 0.44);
+            }
+        }
 
         let mut weights = vec![0.0f32; k * PERSONAL_TOTAL_DIM];
-        for i in 0..weights.len() {
-            weights[i] = prototypes[i] * 3.5;
-        }
-        let mut bias = vec![0.0f32; k];
-        if k == 1 {
-            bias[0] = -1.2;
+        let mut bias = vec![-1.35f32; k];
+        for c in 0..k {
+            let base = c * PERSONAL_TOTAL_DIM;
+            for i in 0..PERSONAL_TOTAL_DIM {
+                weights[base + i] = prototypes[base + i] * 5.0;
+            }
         }
 
         if k >= 2 {
-            let class_weight: Vec<f32> = kept_counts
-                .iter()
-                .map(|&cnt| (n_docs as f32) / ((k as f32) * (cnt.max(1) as f32)))
-                .collect();
             let mut order: Vec<usize> = (0..n_docs).collect();
             let mut step = 0usize;
             for ep in 0..config.epochs {
@@ -549,28 +670,21 @@ impl PersonalFolderRouter {
                 for &idx in &order {
                     step += 1;
                     let (y, ref x) = vecs[idx];
-                    let mut logits = vec![0.0f64; k];
-                    let mut max_l = f64::NEG_INFINITY;
                     for c in 0..k {
-                        let l = Self::dot_row(&weights, c, x) as f64 + bias[c] as f64;
-                        logits[c] = l;
-                        if l > max_l {
-                            max_l = l;
-                        }
-                    }
-                    let mut sum_exp = 0.0f64;
-                    for l in &mut logits {
-                        *l = (*l - max_l).exp();
-                        sum_exp += *l;
-                    }
-                    let cw = class_weight[y];
-                    for c in 0..k {
-                        let p = (logits[c] / sum_exp) as f32;
-                        let target = if c == y { 1.0 } else { 0.0 };
-                        let grad = (p - target) * cw;
+                        let score = (Self::dot_row(&weights, c, x) + bias[c]).clamp(-15.0, 15.0);
+                        let p = 1.0f32 / (1.0 + (-score).exp());
+                        let is_pos = c == y;
+                        let target = if is_pos { 1.0f32 } else { 0.0f32 };
+                        let cls_w = if is_pos {
+                            (n_docs as f32) / (2.0 * (kept_counts[c].max(1) as f32))
+                        } else {
+                            let neg_cnt = n_docs.saturating_sub(kept_counts[c] as usize).max(1);
+                            (n_docs as f32) / (2.0 * (neg_cnt as f32))
+                        };
+                        let grad = (p - target) * cls_w.min(4.0);
                         if grad.abs() > 1e-6 {
                             Self::add_scaled_row(&mut weights, c, x, -lr * grad);
-                            bias[c] -= lr * 0.25 * grad;
+                            bias[c] = (bias[c] - lr * 0.12 * grad).clamp(-2.4, -0.35);
                         }
                     }
                     if step % 64 == 0 {
@@ -588,7 +702,10 @@ impl PersonalFolderRouter {
             doc_counts: kept_counts.clone(),
             weights,
             prototypes,
+            idf,
             bias,
+            min_cos_floor,
+            proto_mean_cos,
             temperature: 1.0,
             struct_mean,
             struct_std,
@@ -650,81 +767,55 @@ impl PersonalFolderRouter {
             boxes,
             &self.struct_mean,
             &self.struct_std,
+            &self.idf,
         );
 
-        if k == 1 {
-            let folder = &self.folders[0];
-            if suppressed.map(|s| s.contains(folder)).unwrap_or(false) {
-                return None;
-            }
-            let cos = Self::dot_row(&self.prototypes, 0, &x);
-            let score = Self::dot_row(&self.weights, 0, &x) + self.bias[0];
-            let prob = 1.0 / (1.0 + (-score / self.temperature.max(0.1)).exp());
-            let gated_conf = if cos < 0.22 { prob.min(0.45) } else { prob };
-            return Some(PersonalPrediction {
-                folder: folder.clone(),
-                confidence: gated_conf.clamp(0.0, 0.99),
-                margin: score,
-                cosine: cos,
-                from_exact_feedback: false,
-            });
-        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_conf = -1.0f32;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut second_score = f32::NEG_INFINITY;
+        let mut best_cos = 0.0f32;
 
-        let mut logits = Vec::with_capacity(k);
-        let mut cosines = Vec::with_capacity(k);
         for c in 0..k {
-            let mut l = Self::dot_row(&self.weights, c, &x) + self.bias[c];
-            let cos = Self::dot_row(&self.prototypes, c, &x);
             if suppressed
                 .map(|s| s.contains(&self.folders[c]))
                 .unwrap_or(false)
             {
-                l = -100.0;
+                continue;
             }
-            logits.push(l);
-            cosines.push(cos);
-        }
+            let cos = Self::dot_row(&self.prototypes, c, &x);
+            let floor = self.min_cos_floor.get(c).copied().unwrap_or(0.32);
+            let mean_c = self.proto_mean_cos.get(c).copied().unwrap_or(0.55);
+            let score = Self::dot_row(&self.weights, c, &x) + self.bias[c];
+            if score > best_score {
+                second_score = best_score;
+                best_score = score;
+            } else if score > second_score {
+                second_score = score;
+            }
 
-        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        if max_l <= -50.0 {
-            return None;
-        }
-        let temp = self.temperature.max(0.1) as f64;
-        let exps: Vec<f64> = logits
-            .iter()
-            .map(|&l| (((l - max_l) as f64) / temp).exp())
-            .collect();
-        let sum_exp: f64 = exps.iter().sum();
-
-        let mut best_idx = 0usize;
-        let mut best_prob = -1.0f64;
-        let mut best_logit = f32::NEG_INFINITY;
-        let mut second_logit = f32::NEG_INFINITY;
-        for c in 0..k {
-            let p = exps[c] / sum_exp;
-            if p > best_prob {
-                second_logit = best_logit;
-                best_logit = logits[c];
-                best_prob = p;
-                best_idx = c;
-            } else if logits[c] > second_logit {
-                second_logit = logits[c];
+            if cos < floor {
+                continue;
+            }
+            let sig = 1.0f32 / (1.0 + (-score / self.temperature.max(0.1)).exp());
+            let radial = ((cos - floor) / (mean_c - floor).max(0.12)).clamp(0.0, 1.0);
+            let open_conf = (sig * (0.82 + 0.18 * radial)).clamp(0.0, 0.99);
+            if open_conf > best_conf {
+                best_conf = open_conf;
+                best_idx = Some(c);
+                best_cos = cos;
             }
         }
 
-        let best_cos = cosines[best_idx];
-        let margin = best_logit - second_logit;
-        let mut conf = best_prob as f32;
-        if best_cos < 0.30 {
-            let cap = ((best_cos.max(0.0) / 0.30) * 0.62).min(0.62);
-            conf = conf.min(cap);
-        } else if self.doc_counts[best_idx] == 1 && best_cos < 0.35 {
-            conf = conf.min(0.60);
-        }
-
+        let winner = best_idx?;
+        let margin = if second_score.is_finite() {
+            best_score - second_score
+        } else {
+            best_score
+        };
         Some(PersonalPrediction {
-            folder: self.folders[best_idx].clone(),
-            confidence: conf.clamp(0.0, 0.99),
+            folder: self.folders[winner].clone(),
+            confidence: best_conf,
             margin,
             cosine: best_cos,
             from_exact_feedback: false,
@@ -750,6 +841,7 @@ impl PersonalFolderRouter {
             boxes,
             &self.struct_mean,
             &self.struct_std,
+            &self.idf,
         );
 
         if source == "undo_revert" {
@@ -766,7 +858,7 @@ impl PersonalFolderRouter {
             }
             if let Some(pred_idx) = self.folders.iter().position(|f| f == predicted_folder) {
                 Self::add_scaled_row(&mut self.weights, pred_idx, &x, -2.5);
-                self.bias[pred_idx] -= 0.4;
+                self.bias[pred_idx] = (self.bias[pred_idx] - 0.4).clamp(-5.0, -0.35);
             }
             return Ok(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -786,10 +878,13 @@ impl PersonalFolderRouter {
             let new_idx = self.folders.len();
             self.folders.push(norm_chosen.clone());
             self.doc_counts.push(0);
-            self.weights.extend(std::iter::repeat(0.0f32).take(PERSONAL_TOTAL_DIM));
+            self.weights
+                .extend(std::iter::repeat(0.0f32).take(PERSONAL_TOTAL_DIM));
             self.prototypes
                 .extend(std::iter::repeat(0.0f32).take(PERSONAL_TOTAL_DIM));
-            self.bias.push(if new_idx == 0 { -1.25 } else { -0.6 });
+            self.bias.push(-1.5);
+            self.min_cos_floor.push(0.34);
+            self.proto_mean_cos.push(0.65);
             new_idx
         };
 
@@ -810,16 +905,15 @@ impl PersonalFolderRouter {
                         mean_proto[i] += self.prototypes[c_base + i];
                     }
                 }
-                let inv = -0.6 * 4.8 / (existing_others as f32);
+                let inv = -0.45 * 5.5 / (existing_others as f32);
                 for i in 0..PERSONAL_TOTAL_DIM {
                     self.weights[base + i] = mean_proto[i] * inv;
                 }
-                Self::add_scaled_row(&mut self.weights, chosen_idx, &x, 4.8);
-                self.bias[chosen_idx] = -1.2;
-            } else {
-                Self::add_scaled_row(&mut self.weights, chosen_idx, &x, 4.8);
-                self.bias[chosen_idx] = -1.4;
             }
+            Self::add_scaled_row(&mut self.weights, chosen_idx, &x, 5.5);
+            self.bias[chosen_idx] = -1.5;
+            self.min_cos_floor[chosen_idx] = 0.34;
+            self.proto_mean_cos[chosen_idx] = 0.65;
             self.doc_counts[chosen_idx] = 1;
         } else {
             let old_w = prev_cnt as f32;
@@ -832,30 +926,15 @@ impl PersonalFolderRouter {
             self.doc_counts[chosen_idx] = prev_cnt.saturating_add(1);
 
             let s_chosen = Self::dot_row(&self.weights, chosen_idx, &x) + self.bias[chosen_idx];
-            let mut best_other: Option<(usize, f32)> = None;
-            for c in 0..self.folders.len() {
-                if c == chosen_idx {
-                    continue;
-                }
-                let sc = Self::dot_row(&self.weights, c, &x) + self.bias[c];
-                if best_other.map(|(_, s)| sc > s).unwrap_or(true) {
-                    best_other = Some((c, sc));
-                }
-            }
-            let margin_target = 3.2f32;
-            let competitor_score = best_other.map(|(_, s)| s).unwrap_or(0.0);
-            let loss = (margin_target - (s_chosen - competitor_score)).max(0.0);
+            let loss = (2.8 - s_chosen).max(0.0);
             let tau = (loss / (2.0 * x.norm_sq + 0.5)).clamp(0.6, 3.5);
             Self::add_scaled_row(&mut self.weights, chosen_idx, &x, tau);
-            self.bias[chosen_idx] += 0.12 * tau;
-            if let Some((other_idx, _)) = best_other {
-                Self::add_scaled_row(&mut self.weights, other_idx, &x, -0.45 * tau);
-            }
+            self.bias[chosen_idx] = (self.bias[chosen_idx] + 0.10 * tau).clamp(-4.0, -0.35);
         }
 
         if let Some(pred_idx) = self.folders.iter().position(|f| f == predicted_folder) {
             if pred_idx != chosen_idx {
-                Self::add_scaled_row(&mut self.weights, pred_idx, &x, -1.2);
+                Self::add_scaled_row(&mut self.weights, pred_idx, &x, -1.6);
             }
         }
 
@@ -878,6 +957,7 @@ impl PersonalFolderRouter {
             .iter()
             .flat_map(|f| f.to_le_bytes())
             .collect();
+        let idf_bytes: Vec<u8> = self.idf.iter().flat_map(|f| f.to_le_bytes()).collect();
 
         let tensors = vec![
             (
@@ -888,6 +968,11 @@ impl PersonalFolderRouter {
             (
                 "prototypes",
                 TensorView::new(Dtype::F32, vec![k, PERSONAL_TOTAL_DIM], &p_bytes)
+                    .map_err(|e| RouterError::ModelFormat(e.to_string()))?,
+            ),
+            (
+                "idf",
+                TensorView::new(Dtype::F32, vec![PERSONAL_HASH_DIM], &idf_bytes)
                     .map_err(|e| RouterError::ModelFormat(e.to_string()))?,
             ),
         ];
@@ -908,12 +993,14 @@ impl PersonalFolderRouter {
             })
             .collect();
         let meta = PersonalRouterMeta {
-            schema_version: "2.0.0".to_string(),
+            schema_version: "2.1.0".to_string(),
             hash_dim: PERSONAL_HASH_DIM,
             struct_dim: STRUCT_DIM,
             folders: self.folders.clone(),
             doc_counts: self.doc_counts.clone(),
             bias: self.bias.clone(),
+            min_cos_floor: self.min_cos_floor.clone(),
+            proto_mean_cos: self.proto_mean_cos.clone(),
             temperature: self.temperature,
             struct_mean: self.struct_mean.to_vec(),
             struct_std: self.struct_std.to_vec(),
@@ -953,6 +1040,17 @@ impl PersonalFolderRouter {
                 .map_err(|e| RouterError::ModelFormat(e.to_string()))?
                 .data(),
         );
+        let idf = match st.tensor("idf") {
+            Ok(v) => {
+                let arr = bytes_to_f32_vec(v.data());
+                if arr.len() == PERSONAL_HASH_DIM {
+                    arr
+                } else {
+                    vec![1.0; PERSONAL_HASH_DIM]
+                }
+            }
+            Err(_) => vec![1.0; PERSONAL_HASH_DIM],
+        };
         let expected_len = meta.folders.len() * PERSONAL_TOTAL_DIM;
         if weights.len() != expected_len || prototypes.len() != expected_len {
             return Err(RouterError::ModelFormat(
@@ -969,6 +1067,18 @@ impl PersonalFolderRouter {
             struct_std.copy_from_slice(&meta.struct_std);
         }
 
+        let k = meta.folders.len();
+        let min_cos_floor = if meta.min_cos_floor.len() == k {
+            meta.min_cos_floor
+        } else {
+            vec![0.32; k]
+        };
+        let proto_mean_cos = if meta.proto_mean_cos.len() == k {
+            meta.proto_mean_cos
+        } else {
+            vec![0.55; k]
+        };
+
         let suppressed_feedback: BTreeMap<String, HashSet<String>> = meta
             .suppressed_feedback
             .into_iter()
@@ -980,7 +1090,10 @@ impl PersonalFolderRouter {
             doc_counts: meta.doc_counts,
             weights,
             prototypes,
+            idf,
             bias: meta.bias,
+            min_cos_floor,
+            proto_mean_cos,
             temperature: meta.temperature,
             struct_mean,
             struct_std,

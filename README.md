@@ -37,11 +37,12 @@ I am building Sbup in 7 Agile sprints so every piece gets tested on real folders
 
 - **Workspace tests:** `29 / 29` passed (`0` compiler or Cargo warnings, `16 / 16` Rust-vs-Python golden router parity cases passing)
 - **Red-team security checks blocked:** `16 / 16` (`100%`, including a live Windows `mklink /J` junction escape and zero unapproved file moves)
-- **Modern 8-Type Base Sorter (`3,206` held-out public docs: `1,773` archival OCR + `1,433` modern digital):**
-  - Overall 8-type accuracy: `88.77%` (`89.10%` Macro-F1, `0.0119` ECE)
-  - Confident auto-route precision (`>= 0.70`): `96.32%` (`17.84%` review rate)
-  - Modern digital slice (`DocLayNet`, `CORD-v2`, `FUNSD`, `Enron`, `Resumes`, `AG News`): `96.30%` accuracy (`98.89%` confident auto-route)
-  - Archival 1990s OCR slice (`RVL-CDIP`): `82.68%` accuracy (`93.61%` confident auto-route)
+- **Modern 8-Type Base Sorter (`3,126` held-out public docs, tested plain-text-only with zero 2D-box shortcut):**
+  - Overall plain-text 8-type accuracy: `88.26%` (`88.56%` Macro-F1, `0.0150` ECE; boxed `87.94%`)
+  - Confident auto-route precision (`>= 0.70`): `96.02%` (`19.64%` review rate)
+  - Modern digital plain-text slice (`DocLayNet`, `CORD-v2`, `FUNSD`, `Enron`, `Resumes`, `AG News`): `95.71%` accuracy (`99.03%` confident auto-route)
+  - Archival 1990s OCR slice (`RVL-CDIP`): `82.57%` accuracy (`93.08%` confident auto-route)
+  - Personal folder open-set engine (`DOC` 1-vs-rest sigmoids + `ADB` per-folder spherical radii + local drive IDF): `75.35 ms` local training (`451.6 KB` `.safetensors`), `0` false personal-folder captures on loose files
 - **400-file release benchmark (`sbup-cli bench --files 400`):**
   - Cold scan + index: `224.46 ms`
   - Warm re-scan (`0` changed files): `30.54 ms`

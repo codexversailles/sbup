@@ -13,7 +13,8 @@ fn struct_word_re() -> &'static Regex {
 fn currency_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:\$|€|£|¥|\b(?:usd|eur|gbp|total|subtotal|amount|balance)\b)").unwrap()
+        Regex::new(r"(?i)(?:\$|€|£|¥|\b(?:usd|eur|gbp|php|total|subtotal|amount|balance)\b)")
+            .unwrap()
     })
 }
 
@@ -82,6 +83,8 @@ pub fn extract_head_zone_text(
     paragraphs: Option<&[String]>,
     boxes: Option<&[[f32; 4]]>,
 ) -> String {
+    let mut head_part = String::new();
+    let mut tail_part = String::new();
     if let (Some(ps), Some(bs)) = (paragraphs, boxes) {
         if !ps.is_empty() && ps.len() == bs.len() {
             let mut top: Vec<(f32, &str)> = ps
@@ -96,23 +99,59 @@ pub fn extract_head_zone_text(
                     }
                 })
                 .collect();
+            let mut bot: Vec<(f32, &str)> = ps
+                .iter()
+                .zip(bs.iter())
+                .filter_map(|(p, b)| {
+                    let pt = p.trim();
+                    if b[1] >= 0.72 && !pt.is_empty() {
+                        Some((b[1], pt))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             if !top.is_empty() {
                 top.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let joined = top
+                head_part = top
                     .into_iter()
                     .map(|(_, s)| s)
                     .collect::<Vec<_>>()
-                    .join("\n");
-                return joined.chars().take(500).collect();
+                    .join("\n")
+                    .chars()
+                    .take(420)
+                    .collect();
+            }
+            if !bot.is_empty() {
+                bot.sort_by(|a, b| a.0.total_cmp(&b.0));
+                tail_part = bot
+                    .into_iter()
+                    .map(|(_, s)| s)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .chars()
+                    .take(280)
+                    .collect();
             }
         }
     }
-    let char_len = text.chars().count();
-    if char_len == 0 {
-        return String::new();
+    if head_part.is_empty() {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        if n > 0 {
+            let cutoff = (n / 4).clamp(240, 420).min(n);
+            head_part = chars[..cutoff].iter().collect();
+            if n > cutoff + 120 {
+                let tail_n = (n / 5).min(280);
+                tail_part = chars[n - tail_n..].iter().collect();
+            }
+        }
     }
-    let cutoff = (char_len / 4).clamp(240, 500);
-    text.chars().take(cutoff).collect()
+    if !tail_part.is_empty() {
+        format!("{head_part}\n{tail_part}")
+    } else {
+        head_part
+    }
 }
 
 pub fn extract_structural_features(
@@ -241,7 +280,7 @@ pub fn extract_structural_features(
                 }
             }
             if total_box_chars > 0.0 {
-                feats[21] = 1.0;
+                feats[21] = 0.0;
                 feats[22] = (top_chars / total_box_chars) as f32;
                 feats[23] = (bot_chars / total_box_chars) as f32;
                 for i in 0..64 {

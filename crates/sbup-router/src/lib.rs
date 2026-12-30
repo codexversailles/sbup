@@ -182,7 +182,7 @@ impl HybridDocumentRouter {
         }
 
         let (base_cat, fine_cat, base_conf, source) = if let Some(ref base) = self.base {
-            let pred = base.predict(text, paragraphs, boxes)?;
+            let pred = base.predict_with_path(old_path, text, paragraphs, boxes)?;
             let src = if pred.confidence >= self.config.confidence_threshold
                 && pred.category != BaseCategory::Other
             {
