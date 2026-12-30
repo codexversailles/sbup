@@ -765,7 +765,10 @@ impl IndexStore {
                     if !joined_ocr.trim().is_empty() {
                         let source_ext = normalize_ext(&entry.ext);
                         let merged_raw = match extracted_doc.as_ref() {
-                            Some(prev) if !prev.cleaned_text.trim().is_empty() => {
+                            Some(prev)
+                                if !prev.cleaned_text.trim().is_empty()
+                                    && !needs_ocr_fallback(&prev.cleaned_text) =>
+                            {
                                 format!("{}\n\n{}", prev.cleaned_text, joined_ocr)
                             }
                             _ => joined_ocr,

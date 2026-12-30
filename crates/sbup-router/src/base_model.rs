@@ -804,7 +804,7 @@ impl BaseModernRouter {
         boxes: Option<&[[f32; 4]]>,
     ) -> Result<BasePrediction, RouterError> {
         let mut pred = self.predict(text, paragraphs, boxes)?;
-        let prior = filename_and_extension_prior(old_path, self.linear.base_classes());
+        let prior = filename_and_head_prior(old_path, text, self.linear.base_classes());
         if prior.iter().all(|&v| v.abs() < 1e-6) {
             return Ok(pred);
         }
@@ -898,9 +898,13 @@ impl BaseModernRouter {
     }
 }
 
-fn filename_and_extension_prior(old_path: &str, base_classes: &[BaseCategory]) -> Vec<f32> {
+fn filename_and_head_prior(
+    old_path: &str,
+    text: &str,
+    base_classes: &[BaseCategory],
+) -> Vec<f32> {
     let mut prior = vec![0.0f32; base_classes.len()];
-    if old_path.is_empty() {
+    if old_path.is_empty() && text.is_empty() {
         return prior;
     }
     let fname = Path::new(old_path)
@@ -920,6 +924,7 @@ fn filename_and_extension_prior(old_path: &str, base_classes: &[BaseCategory]) -
             .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
             .collect::<String>()
     );
+    let head_lower: String = text.chars().take(600).collect::<String>().to_ascii_lowercase();
     let add = |prior: &mut [f32], cat: BaseCategory, boost: f32| {
         if let Some(idx) = base_classes.iter().position(|&c| c == cat) {
             prior[idx] += boost;
@@ -963,6 +968,15 @@ fn filename_and_extension_prior(old_path: &str, base_classes: &[BaseCategory]) -
         || norm_name.contains(" assignment ")
         || norm_name.contains(" reviewer ")
     {
+        add(&mut prior, BaseCategory::ReportsAcademic, 2.6);
+    }
+    if head_lower.contains("mini-capstone paper")
+        || head_lower.contains("capstone project")
+        || head_lower.contains("research paper")
+        || head_lower.contains("course handout")
+        || head_lower.contains("study guide")
+        || head_lower.contains("in partial fulfillment")
+    {
         add(&mut prior, BaseCategory::ReportsAcademic, 2.0);
     }
     if norm_name.contains(" invoice ")
@@ -1001,7 +1015,10 @@ fn filename_and_extension_prior(old_path: &str, base_classes: &[BaseCategory]) -
         || norm_name.contains(" news ")
         || ext == "pptx"
     {
-        add(&mut prior, BaseCategory::SlidesMedia, 1.7);
+        add(&mut prior, BaseCategory::SlidesMedia, 2.4);
+    }
+    if head_lower.contains("presented by") && head_lower.contains("learning objectives") {
+        add(&mut prior, BaseCategory::SlidesMedia, 2.2);
     }
     if norm_name.contains(" specification ")
         || norm_name.contains(" manual ")

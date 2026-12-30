@@ -163,6 +163,14 @@ pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
     headers.sort_by_key(|n| numeric_xml_suffix(n));
     footers.sort_by_key(|n| numeric_xml_suffix(n));
 
+    let body_text = read_zip_text(&mut archive, "word/document.xml")
+        .map(|xml| extract_xml_paragraphs(&xml, "p", "t").join("\n"))
+        .unwrap_or_default();
+    let body_alpha = body_text.chars().filter(|c| c.is_alphabetic()).count();
+    if body_alpha < 10 {
+        return Ok(String::new());
+    }
+
     let mut sections: Vec<String> = Vec::new();
     for h in headers {
         if let Some(xml) = read_zip_text(&mut archive, &h) {
@@ -172,11 +180,8 @@ pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
             }
         }
     }
-    if let Some(xml) = read_zip_text(&mut archive, "word/document.xml") {
-        let paras = extract_xml_paragraphs(&xml, "p", "t");
-        if !paras.is_empty() {
-            sections.push(paras.join("\n"));
-        }
+    if !body_text.trim().is_empty() {
+        sections.push(body_text);
     }
     if has_footnotes {
         if let Some(xml) = read_zip_text(&mut archive, "word/footnotes.xml") {
@@ -460,8 +465,90 @@ fn extract_zip_embedded_images(
     out
 }
 
+fn extract_rels_media_targets(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("Target=") {
+        let after = &rest[pos + 7..];
+        let Some(quote) = after.chars().next() else {
+            break;
+        };
+        if quote != '"' && quote != '\'' {
+            rest = after;
+            continue;
+        }
+        let inner = &after[1..];
+        let Some(end) = inner.find(quote) else {
+            break;
+        };
+        let target = &inner[..end];
+        if let Some(idx) = target.find("media/") {
+            out.push(format!("word/{}", &target[idx..]));
+        }
+        rest = &inner[end + 1..];
+    }
+    out
+}
+
 pub fn extract_docx_embedded_images(bytes: &[u8], max_images: usize) -> Vec<Vec<u8>> {
-    extract_zip_embedded_images(bytes, "word/media/", max_images)
+    let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
+        return Vec::new();
+    };
+    let mut header_footer_media: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut doc_media: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rel_names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_string();
+            if name.starts_with("word/_rels/") && name.ends_with(".rels") {
+                rel_names.push(name);
+            }
+        }
+    }
+    for name in rel_names {
+        if let Some(xml) = read_zip_text(&mut archive, &name) {
+            let targets = extract_rels_media_targets(&xml);
+            if name == "word/_rels/document.xml.rels" {
+                doc_media.extend(targets);
+            } else if name.contains("header") || name.contains("footer") {
+                header_footer_media.extend(targets);
+            }
+        }
+    }
+
+    let mut media_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            let entry = archive.by_index(i).ok()?;
+            let name = entry.name().to_string();
+            if !name.starts_with("word/media/")
+                || entry.size() == 0
+                || entry.size() > MAX_EMBEDDED_IMAGE_BYTES
+            {
+                return None;
+            }
+            if header_footer_media.contains(&name) && !doc_media.contains(&name) {
+                return None;
+            }
+            let ext = name
+                .rsplit('.')
+                .next()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            EMBEDDED_IMAGE_EXTS.contains(&ext.as_str()).then_some(name)
+        })
+        .collect();
+    media_names.sort_by_key(|n| numeric_xml_suffix(n));
+
+    let mut out = Vec::new();
+    for name in media_names.into_iter().take(max_images) {
+        if let Ok(mut entry) = archive.by_name(&name) {
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                out.push(buf);
+            }
+        }
+    }
+    out
 }
 
 pub fn extract_pptx_embedded_images(bytes: &[u8], max_images: usize) -> Vec<Vec<u8>> {

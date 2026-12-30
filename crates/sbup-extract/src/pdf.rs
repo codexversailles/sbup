@@ -521,6 +521,7 @@ pub fn needs_ocr_fallback(text: &str) -> bool {
     let mut alpha = 0usize;
     let mut total = 0usize;
     let mut control_or_garbled = 0usize;
+    let mut nul_or_ctrl = 0usize;
     for ch in trimmed.chars() {
         if ch.is_whitespace() {
             continue;
@@ -528,15 +529,32 @@ pub fn needs_ocr_fallback(text: &str) -> bool {
         total += 1;
         if ch.is_alphabetic() {
             alpha += 1;
-        } else if ch.is_control() || ch == '\u{fffd}' {
+        } else if ch == '\0' || ch.is_control() || ch == '\u{fffd}' {
             control_or_garbled += 1;
+            if ch == '\0' || (ch.is_control() && ch != '\t') {
+                nul_or_ctrl += 1;
+            }
         }
     }
     if alpha < 40 {
         return true;
     }
-    if total > 0 && (control_or_garbled as f32 / total as f32) > 0.12 {
+    if total > 0 && ((control_or_garbled as f32 / total as f32) > 0.12 || (nul_or_ctrl as f32 / total as f32) > 0.01) {
         return true;
+    }
+    let non_empty_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty_lines.len() >= 15 {
+        let tiny_lines = non_empty_lines
+            .iter()
+            .filter(|l| l.chars().count() <= 2)
+            .count();
+        if (tiny_lines as f32 / non_empty_lines.len() as f32) >= 0.25 {
+            return true;
+        }
     }
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if words.len() >= 8 {
