@@ -15,10 +15,10 @@ use sbup_contracts::{
     EMBEDDED_SCHEMA_SQL, RrfConfig,
 };
 use sbup_extract::{
-    MediaHeaderMeta, MediaHeaderReader, WinRtOcrProvider, build_extracted_document_from_text,
-    chunk_document, classify_media_kind, extract_document, is_bogus_media_date,
-    is_extractable_extension, is_ocr_candidate_extension, is_ocr_image_extension,
-    merge_ocr_pages, needs_ocr_fallback, normalize_ext, summarize_text,
+    DocumentChunk, ExtractError, ExtractedDocument, MediaHeaderMeta, MediaHeaderReader,
+    WinRtOcrProvider, build_extracted_document_from_text, chunk_document, classify_media_kind,
+    extract_document, is_bogus_media_date, is_extractable_extension, is_ocr_candidate_extension,
+    is_ocr_image_extension, merge_ocr_pages, needs_ocr_fallback, normalize_ext, summarize_text,
 };
 use sbup_ntfs::{
     ExclusionPolicy, FolderRollup, INTERNAL_STATE_DIR, MftUsnScanner, NtfsGuardError,
@@ -759,9 +759,13 @@ impl IndexStore {
         let mut changed = 0usize;
         let mut ocr_pages_run = 0usize;
         let mut ocr_cache_hits = 0usize;
+        let mut runtime_skipped_locks = 0usize;
         let mut ocr_provider: Option<Option<WinRtOcrProvider>> = None;
 
-        for entry in &tier1.entries {
+        let mut meta_only_indices: Vec<usize> = Vec::new();
+        let mut work_items: Vec<(usize, bool)> = Vec::new();
+
+        for (entry_idx, entry) in tier1.entries.iter().enumerate() {
             seen_paths.insert(entry.rel_path.clone());
             let want_excl = i64::from(entry.is_excluded);
             let clean_ext_early = normalize_ext(&entry.ext);
@@ -777,8 +781,9 @@ impl IndexStore {
             if let Some(&(prev_size, prev_mtime, prev_excl, prev_text, prev_ocr)) =
                 existing.get(&entry.rel_path)
             {
-                let same_meta =
-                    prev_size == entry.size_bytes && prev_mtime == entry.mtime_ns && prev_excl == want_excl;
+                let same_meta = prev_size == entry.size_bytes
+                    && prev_mtime == entry.mtime_ns
+                    && prev_excl == want_excl;
                 let needs_ocr_retry = !opts.tier1_only
                     && !entry.is_excluded
                     && opts.ocr_enabled
@@ -793,33 +798,68 @@ impl IndexStore {
             }
 
             if opts.tier1_only || entry.is_excluded || (!is_doc_or_ocr && entry.size_bytes > 0) {
-                if entry.is_excluded {
-                    Self::delete_document_rows(&tx, &entry.rel_path)?;
-                }
-                tx.execute(
-                    "INSERT OR REPLACE INTO files_inventory(
-                        volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
-                        blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
-                        is_text_indexed, ocr_applied, indexed_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', ?7, ?8, ?9, 0, 0, ?10)",
-                    params![
-                        entry.volume_serial as i64,
-                        entry.mft_file_id as i64,
-                        entry.parent_file_id as i64,
-                        entry.rel_path,
-                        entry.size_bytes as i64,
-                        entry.mtime_ns,
-                        entry.ext,
-                        i64::from(entry.is_reparse_point),
-                        want_excl,
-                        now_iso,
-                    ],
-                )?;
-                changed += 1;
-                continue;
+                meta_only_indices.push(entry_idx);
+            } else {
+                work_items.push((entry_idx, is_photo_album_img));
             }
+        }
 
+        for entry_idx in meta_only_indices {
+            let entry = &tier1.entries[entry_idx];
+            let want_excl = i64::from(entry.is_excluded);
+            if entry.is_excluded && existing.contains_key(&entry.rel_path) {
+                Self::delete_document_rows(&tx, &entry.rel_path)?;
+            }
+            let mut inv_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO files_inventory(
+                    volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
+                    blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
+                    is_text_indexed, ocr_applied, indexed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', ?7, ?8, ?9, 0, 0, ?10)",
+            )?;
+            inv_stmt.execute(params![
+                entry.volume_serial as i64,
+                entry.mft_file_id as i64,
+                entry.parent_file_id as i64,
+                entry.rel_path,
+                entry.size_bytes as i64,
+                entry.mtime_ns,
+                entry.ext,
+                i64::from(entry.is_reparse_point),
+                want_excl,
+                now_iso,
+            ])?;
             changed += 1;
+        }
+
+        struct PreparedFileWork {
+            entry_idx: usize,
+            skipped_lock: bool,
+            hashes: sbup_ntfs::FileHashes,
+            extracted_doc: Option<ExtractedDocument>,
+            base_needs_ocr: bool,
+            chunks_with_vecs: Vec<(DocumentChunk, Vec<u8>)>,
+            sketch: Option<dedup::CachedSketch>,
+        }
+
+        let is_skippable_io = |err: &std::io::Error| -> bool {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let prepare_one = |entry_idx: usize, is_photo_album_img: bool| -> Result<PreparedFileWork, IndexError> {
+            let entry = &tier1.entries[entry_idx];
             let hashes = if is_photo_album_img {
                 sbup_ntfs::FileHashes {
                     blake3: String::new(),
@@ -827,19 +867,43 @@ impl IndexStore {
                     size_bytes: entry.size_bytes,
                 }
             } else {
-                compute_file_hashes(&entry.abs_path)?
+                match compute_file_hashes(&entry.abs_path) {
+                    Ok(h) => h,
+                    Err(NtfsGuardError::Io(ref e)) if is_skippable_io(e) => {
+                        return Ok(PreparedFileWork {
+                            entry_idx,
+                            skipped_lock: true,
+                            hashes: sbup_ntfs::FileHashes {
+                                blake3: String::new(),
+                                sha256: String::new(),
+                                size_bytes: entry.size_bytes,
+                            },
+                            extracted_doc: None,
+                            base_needs_ocr: false,
+                            chunks_with_vecs: Vec::new(),
+                            sketch: None,
+                        });
+                    }
+                    Err(e) => return Err(IndexError::Ntfs(e)),
+                }
             };
-            let mut is_text = 0i64;
-            let mut ocr_applied = 0i64;
-            let mut content_hash = if hashes.blake3.len() >= 32 {
-                hashes.blake3[..32].to_string()
-            } else {
-                blake3::hash(entry.rel_path.as_bytes()).to_hex()[..32].to_string()
-            };
-            Self::delete_document_rows(&tx, &entry.rel_path)?;
 
-            let mut extracted_doc = if is_extractable_extension(&entry.ext) {
-                extract_document(&entry.abs_path, &entry.rel_path).ok()
+            let extracted_doc = if is_extractable_extension(&entry.ext) {
+                match extract_document(&entry.abs_path, &entry.rel_path) {
+                    Ok(d) => Some(d),
+                    Err(ExtractError::Io(ref e)) if is_skippable_io(e) => {
+                        return Ok(PreparedFileWork {
+                            entry_idx,
+                            skipped_lock: true,
+                            hashes,
+                            extracted_doc: None,
+                            base_needs_ocr: false,
+                            chunks_with_vecs: Vec::new(),
+                            sketch: None,
+                        });
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -860,123 +924,248 @@ impl IndexStore {
                 }
             };
 
-            if opts.ocr_enabled && is_ocr_candidate_extension(&entry.ext) && base_needs_ocr {
-                let cached_pages = Self::load_cached_ocr_pages(&tx, &hashes.blake3)?;
-                let pages_opt = if let Some(cached) = cached_pages {
-                    ocr_cache_hits += 1;
-                    Some(cached)
-                } else {
-                    let provider_ref = ocr_provider
-                        .get_or_insert_with(|| WinRtOcrProvider::new().ok())
-                        .as_ref();
-                    if let Some(prov) = provider_ref {
-                        match prov.ocr_file_pages(&entry.abs_path, opts.max_ocr_pages) {
-                            Ok(pages) => {
-                                ocr_pages_run += pages.len();
-                                Self::save_cached_ocr_pages(&tx, &hashes.blake3, &pages, &now_iso)?;
-                                Some(pages)
-                            }
-                            Err(_) => None,
-                        }
-                    } else {
-                        None
-                    }
-                };
+            let will_run_ocr =
+                opts.ocr_enabled && is_ocr_candidate_extension(&entry.ext) && base_needs_ocr;
 
-                if let Some(pages) = pages_opt {
-                    ocr_applied = 1;
-                    let (joined_ocr, _) = merge_ocr_pages(&pages);
-                    if !joined_ocr.trim().is_empty() {
-                        let source_ext = normalize_ext(&entry.ext);
-                        let merged_raw = match extracted_doc.as_ref() {
-                            Some(prev)
-                                if !prev.cleaned_text.trim().is_empty()
-                                    && !needs_ocr_fallback(&prev.cleaned_text) =>
-                            {
-                                format!("{}\n\n{}", prev.cleaned_text, joined_ocr)
-                            }
-                            _ => joined_ocr,
-                        };
-                        extracted_doc = Some(build_extracted_document_from_text(
-                            &entry.rel_path,
-                            &source_ext,
-                            merged_raw,
-                            None,
-                            entry.size_bytes,
+            let mut chunks_with_vecs = Vec::new();
+            let mut sketch = None;
+            if !will_run_ocr {
+                if let Some(ref doc) = extracted_doc {
+                    if !doc.cleaned_text.is_empty() {
+                        let chunks = chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
+                        chunks_with_vecs.reserve(chunks.len());
+                        for ch in chunks {
+                            let passage = format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
+                            let vec = self.embedder.encode_int8(&passage);
+                            chunks_with_vecs.push((ch, int8_to_bytes(&vec)));
+                        }
+                        sketch = Some(dedup::build_cached_sketch(
+                            &doc.content_hash,
+                            &doc.cleaned_text,
                         ));
                     }
                 }
             }
 
-            if let Some(doc) = extracted_doc {
-                content_hash = doc.content_hash.clone();
-                if !doc.cleaned_text.is_empty() {
-                    is_text = 1;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO documents(
-                            doc_id, source_path, source_type, title, raw_bytes, clean_bytes, content_hash, summary_cache, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)",
-                        params![
-                            entry.rel_path,
-                            entry.rel_path,
-                            doc.source_type,
-                            doc.title,
-                            doc.raw_bytes as i64,
-                            doc.clean_bytes as i64,
-                            doc.content_hash,
-                            now_iso,
-                        ],
-                    )?;
-                    let chunks = chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
-                    for ch in chunks {
-                        let passage = format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
-                        let vec = self.embedder.encode_int8(&passage);
-                        tx.execute(
-                            "INSERT INTO chunks(doc_id, chunk_index, title, heading_path, text, char_count, token_count)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            params![
-                                ch.doc_id,
-                                ch.chunk_index as i64,
-                                ch.title,
-                                ch.heading_path,
-                                ch.text,
-                                ch.char_count as i64,
-                                (ch.char_count / 4).max(1) as i64,
-                            ],
-                        )?;
-                        let chunk_id = tx.last_insert_rowid();
-                        tx.execute(
-                            "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?1, vec_int8(?2))",
-                            params![chunk_id, int8_to_bytes(&vec)],
-                        )?;
+            Ok(PreparedFileWork {
+                entry_idx,
+                skipped_lock: false,
+                hashes,
+                extracted_doc,
+                base_needs_ocr,
+                chunks_with_vecs,
+                sketch,
+            })
+        };
+
+        const SCAN_BATCH_SIZE: usize = 128;
+        let worker_count = opts.max_worker_threads.clamp(1, 4);
+
+        for batch in work_items.chunks(SCAN_BATCH_SIZE) {
+            let prepared_batch: Vec<PreparedFileWork> = if worker_count > 1 && batch.len() >= 8 {
+                let chunk_sz = batch.len().div_ceil(worker_count);
+                let mut results: Vec<Result<Vec<PreparedFileWork>, IndexError>> = Vec::new();
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for sub in batch.chunks(chunk_sz) {
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::with_capacity(sub.len());
+                            for &(entry_idx, is_photo) in sub {
+                                local.push(prepare_one(entry_idx, is_photo)?);
+                            }
+                            Ok::<Vec<PreparedFileWork>, IndexError>(local)
+                        }));
                     }
-                    if !existing_sketches.contains(&doc.content_hash) {
-                        let sketch = dedup::build_cached_sketch(&doc.content_hash, &doc.cleaned_text);
-                        tx.execute(
-                            "INSERT OR REPLACE INTO dedup_sketches(
-                                content_hash, normalized_hash, word_count, minhash_u32, anchors_json, normalized_text
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
+                    for h in handles {
+                        match h.join() {
+                            Ok(r) => results.push(r),
+                            Err(_) => results.push(Err(IndexError::InvalidArgument(
+                                "scan worker thread panicked".to_string(),
+                            ))),
+                        }
+                    }
+                });
+                let mut flat = Vec::with_capacity(batch.len());
+                for r in results {
+                    flat.extend(r?);
+                }
+                flat
+            } else {
+                let mut flat = Vec::with_capacity(batch.len());
+                for &(entry_idx, is_photo) in batch {
+                    flat.push(prepare_one(entry_idx, is_photo)?);
+                }
+                flat
+            };
+
+            for mut item in prepared_batch {
+                if item.skipped_lock {
+                    runtime_skipped_locks += 1;
+                    continue;
+                }
+                let entry = &tier1.entries[item.entry_idx];
+                changed += 1;
+                let hashes = item.hashes;
+                let mut is_text = 0i64;
+                let mut ocr_applied = 0i64;
+                let mut content_hash = if hashes.blake3.len() >= 32 {
+                    hashes.blake3[..32].to_string()
+                } else {
+                    blake3::hash(entry.rel_path.as_bytes()).to_hex()[..32].to_string()
+                };
+                if existing.contains_key(&entry.rel_path) {
+                    Self::delete_document_rows(&tx, &entry.rel_path)?;
+                }
+
+                if opts.ocr_enabled && is_ocr_candidate_extension(&entry.ext) && item.base_needs_ocr
+                {
+                    let cached_pages = Self::load_cached_ocr_pages(&tx, &hashes.blake3)?;
+                    let pages_opt = if let Some(cached) = cached_pages {
+                        ocr_cache_hits += 1;
+                        Some(cached)
+                    } else {
+                        let provider_ref = ocr_provider
+                            .get_or_insert_with(|| WinRtOcrProvider::new().ok())
+                            .as_ref();
+                        if let Some(prov) = provider_ref {
+                            match prov.ocr_file_pages(&entry.abs_path, opts.max_ocr_pages) {
+                                Ok(pages) => {
+                                    ocr_pages_run += pages.len();
+                                    Self::save_cached_ocr_pages(
+                                        &tx,
+                                        &hashes.blake3,
+                                        &pages,
+                                        &now_iso,
+                                    )?;
+                                    Some(pages)
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(pages) = pages_opt {
+                        ocr_applied = 1;
+                        let (joined_ocr, _) = merge_ocr_pages(&pages);
+                        if !joined_ocr.trim().is_empty() {
+                            let source_ext = normalize_ext(&entry.ext);
+                            let merged_raw = match item.extracted_doc.as_ref() {
+                                Some(prev)
+                                    if !prev.cleaned_text.trim().is_empty()
+                                        && !needs_ocr_fallback(&prev.cleaned_text) =>
+                                {
+                                    format!("{}\n\n{}", prev.cleaned_text, joined_ocr)
+                                }
+                                _ => joined_ocr,
+                            };
+                            item.extracted_doc = Some(build_extracted_document_from_text(
+                                &entry.rel_path,
+                                &source_ext,
+                                merged_raw,
+                                None,
+                                entry.size_bytes,
+                            ));
+                        }
+                    }
+
+                    if let Some(ref doc) = item.extracted_doc {
+                        if !doc.cleaned_text.is_empty() {
+                            let chunks =
+                                chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
+                            item.chunks_with_vecs.clear();
+                            for ch in chunks {
+                                let passage =
+                                    format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
+                                let vec = self.embedder.encode_int8(&passage);
+                                item.chunks_with_vecs.push((ch, int8_to_bytes(&vec)));
+                            }
+                            if !existing_sketches.contains(&doc.content_hash) {
+                                item.sketch = Some(dedup::build_cached_sketch(
+                                    &doc.content_hash,
+                                    &doc.cleaned_text,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(doc) = item.extracted_doc {
+                    content_hash = doc.content_hash.clone();
+                    if !doc.cleaned_text.is_empty() {
+                        is_text = 1;
+                        {
+                            let mut doc_stmt = tx.prepare_cached(
+                                "INSERT OR REPLACE INTO documents(
+                                    doc_id, source_path, source_type, title, raw_bytes, clean_bytes, content_hash, summary_cache, updated_at
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)",
+                            )?;
+                            doc_stmt.execute(params![
+                                entry.rel_path,
+                                entry.rel_path,
+                                doc.source_type,
+                                doc.title,
+                                doc.raw_bytes as i64,
+                                doc.clean_bytes as i64,
+                                doc.content_hash,
+                                now_iso,
+                            ])?;
+                        }
+                        for (ch, vec_bytes) in item.chunks_with_vecs {
+                            {
+                                let mut ch_stmt = tx.prepare_cached(
+                                    "INSERT INTO chunks(doc_id, chunk_index, title, heading_path, text, char_count, token_count)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                )?;
+                                ch_stmt.execute(params![
+                                    ch.doc_id,
+                                    ch.chunk_index as i64,
+                                    ch.title,
+                                    ch.heading_path,
+                                    ch.text,
+                                    ch.char_count as i64,
+                                    (ch.char_count / 4).max(1) as i64,
+                                ])?;
+                            }
+                            let chunk_id = tx.last_insert_rowid();
+                            {
+                                let mut vec_stmt = tx.prepare_cached(
+                                    "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?1, vec_int8(?2))",
+                                )?;
+                                vec_stmt.execute(params![chunk_id, vec_bytes])?;
+                            }
+                        }
+                        if !existing_sketches.contains(&doc.content_hash) {
+                            let sketch = item.sketch.unwrap_or_else(|| {
+                                dedup::build_cached_sketch(&doc.content_hash, &doc.cleaned_text)
+                            });
+                            let mut sk_stmt = tx.prepare_cached(
+                                "INSERT OR REPLACE INTO dedup_sketches(
+                                    content_hash, normalized_hash, word_count, minhash_u32, anchors_json, normalized_text
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            )?;
+                            sk_stmt.execute(params![
                                 sketch.content_hash,
                                 sketch.normalized_hash,
                                 sketch.word_count as i64,
                                 sketch.minhash_u32,
                                 dedup::serialize_anchors(&sketch.anchors),
                                 sketch.normalized_text,
-                            ],
-                        )?;
-                        existing_sketches.insert(doc.content_hash);
+                            ])?;
+                            existing_sketches.insert(doc.content_hash);
+                        }
                     }
                 }
-            }
 
-            tx.execute(
-                "INSERT OR REPLACE INTO files_inventory(
-                    volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
-                    blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
-                    is_text_indexed, ocr_applied, indexed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14)",
-                params![
+                let mut inv_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO files_inventory(
+                        volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
+                        blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
+                        is_text_indexed, ocr_applied, indexed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14)",
+                )?;
+                inv_stmt.execute(params![
                     entry.volume_serial as i64,
                     entry.mft_file_id as i64,
                     entry.parent_file_id as i64,
@@ -991,8 +1180,8 @@ impl IndexStore {
                     is_text,
                     ocr_applied,
                     now_iso,
-                ],
-            )?;
+                ])?;
+            }
         }
 
         let mut removed = 0usize;
@@ -1027,7 +1216,7 @@ impl IndexStore {
             excluded_files: tier1.excluded_files,
             ocr_pages_run,
             ocr_cache_hits,
-            skipped_lock_files: tier1.skipped_lock_files,
+            skipped_lock_files: tier1.skipped_lock_files + runtime_skipped_locks,
             skipped_reparse_points: tier1.skipped_reparse_points,
             skipped_unsafe_names: tier1.skipped_unsafe_names,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

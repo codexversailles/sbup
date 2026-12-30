@@ -286,31 +286,6 @@ pub fn build_cached_sketch(content_hash: &str, raw_text: &str) -> CachedSketch {
     }
 }
 
-fn exact_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
-    }
-    let inter = if a.len() <= b.len() {
-        a.iter().filter(|x| b.contains(*x)).count()
-    } else {
-        b.iter().filter(|x| a.contains(*x)).count()
-    };
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        (inter as f64) / (union as f64)
-    }
-}
-
-fn exact_containment(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
-    if a.is_empty() {
-        return if b.is_empty() { 1.0 } else { 0.0 };
-    }
-    let inter = a.iter().filter(|x| b.contains(*x)).count();
-    (inter as f64) / (a.len() as f64)
-}
-
 fn word_multiset_eq(words_a: &[&str], words_b: &[&str]) -> bool {
     if words_a.is_empty() || words_a.len() != words_b.len() {
         return false;
@@ -379,11 +354,133 @@ impl UnionFind {
     }
 }
 
-fn classify_text_pair(
+fn char_shingle_hashes(normalized: &str, k: usize) -> Vec<u64> {
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = if chars.len() <= k {
+        vec![fast_shingle_hash32(normalized.as_bytes())]
+    } else {
+        let mut buf = [0u8; 32];
+        let mut hashes = Vec::with_capacity(chars.len() - k + 1);
+        for w in chars.windows(k) {
+            let mut len = 0usize;
+            for &ch in w {
+                let mut tmp = [0u8; 4];
+                let enc = ch.encode_utf8(&mut tmp).as_bytes();
+                if len + enc.len() <= buf.len() {
+                    buf[len..len + enc.len()].copy_from_slice(enc);
+                    len += enc.len();
+                }
+            }
+            hashes.push(fast_shingle_hash32(&buf[..len]));
+        }
+        hashes
+    };
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn word_token_hashes(normalized: &str) -> Vec<u64> {
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<u64> = normalized
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(|w| fast_shingle_hash32(w.as_bytes()))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn sorted_intersection_count(a: &[u64], b: &[u64]) -> usize {
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            inter += 1;
+            i += 1;
+            j += 1;
+        } else if a[i] < b[j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    inter
+}
+
+fn sorted_jaccard(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = sorted_intersection_count(a, b);
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        (inter as f64) / (union as f64)
+    }
+}
+
+fn sorted_containment(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() {
+        return if b.is_empty() { 1.0 } else { 0.0 };
+    }
+    let inter = sorted_intersection_count(a, b);
+    (inter as f64) / (a.len() as f64)
+}
+
+fn anchors_signature_hash(anchors: &BTreeSet<String>) -> Option<u64> {
+    if anchors.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    for a in anchors {
+        hasher.update(a.as_bytes());
+        hasher.update(&[0u8]);
+    }
+    let hash = hasher.finalize();
+    let b = hash.as_bytes();
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn minhash_jaccard_est(a: &[u32; NUM_PERM], b: &[u32; NUM_PERM]) -> f64 {
+    let mut eq = 0usize;
+    for i in 0..NUM_PERM {
+        if a[i] == b[i] {
+            eq += 1;
+        }
+    }
+    (eq as f64) / (NUM_PERM as f64)
+}
+
+struct PrecomputedDocHashes {
+    char5: Vec<u64>,
+    word1: Vec<u64>,
+}
+
+impl PrecomputedDocHashes {
+    fn from_normalized(normalized: &str) -> Self {
+        Self {
+            char5: char_shingle_hashes(normalized, CHAR_K),
+            word1: word_token_hashes(normalized),
+        }
+    }
+}
+
+fn classify_text_pair_fast(
     path_a: &str,
     sketch_a: &CachedSketch,
+    hashes_a: &PrecomputedDocHashes,
     path_b: &str,
     sketch_b: &CachedSketch,
+    hashes_b: &PrecomputedDocHashes,
     rules: &DedupRules,
 ) -> DuplicatePair {
     let t = &rules.thresholds;
@@ -398,39 +495,30 @@ fn classify_text_pair(
         };
     }
 
-    let words_a: Vec<&str> = if sketch_a.normalized_text.is_empty() {
-        Vec::new()
-    } else {
-        sketch_a.normalized_text.split(' ').collect()
-    };
-    let words_b: Vec<&str> = if sketch_b.normalized_text.is_empty() {
-        Vec::new()
-    } else {
-        sketch_b.normalized_text.split(' ').collect()
-    };
-    let c_a = char_shingles(&sketch_a.normalized_text, CHAR_K);
-    let c_b = char_shingles(&sketch_b.normalized_text, CHAR_K);
-    let j_char5 = exact_jaccard(&c_a, &c_b);
-    let w_set_a: HashSet<String> = words_a.iter().map(|s| (*s).to_string()).collect();
-    let w_set_b: HashSet<String> = words_b.iter().map(|s| (*s).to_string()).collect();
-    let j_word1 = exact_jaccard(&w_set_a, &w_set_b);
-    let c_max = exact_containment(&c_a, &c_b).max(exact_containment(&c_b, &c_a));
-    let max_w = words_a.len().max(words_b.len());
+    let j_char5 = sorted_jaccard(&hashes_a.char5, &hashes_b.char5);
+    let j_word1 = sorted_jaccard(&hashes_a.word1, &hashes_b.word1);
+    let c_max = sorted_containment(&hashes_a.char5, &hashes_b.char5)
+        .max(sorted_containment(&hashes_b.char5, &hashes_a.char5));
+    let max_w = sketch_a.word_count.max(sketch_b.word_count);
     let w_ratio = if max_w == 0 {
         1.0
     } else {
-        (words_a.len().min(words_b.len()) as f64) / (max_w as f64)
+        (sketch_a.word_count.min(sketch_b.word_count) as f64) / (max_w as f64)
     };
 
-    if word_multiset_eq(&words_a, &words_b) {
-        return DuplicatePair {
-            path_a: path_a.to_string(),
-            path_b: path_b.to_string(),
-            relation: "near_duplicate".to_string(),
-            reason: "word_multiset_reorder".to_string(),
-            jaccard_char5: j_char5,
-            max_containment: c_max,
-        };
+    if sketch_a.word_count == sketch_b.word_count && sketch_a.word_count > 0 {
+        let words_a: Vec<&str> = sketch_a.normalized_text.split(' ').collect();
+        let words_b: Vec<&str> = sketch_b.normalized_text.split(' ').collect();
+        if word_multiset_eq(&words_a, &words_b) {
+            return DuplicatePair {
+                path_a: path_a.to_string(),
+                path_b: path_b.to_string(),
+                relation: "near_duplicate".to_string(),
+                reason: "word_multiset_reorder".to_string(),
+                jaccard_char5: j_char5,
+                max_containment: c_max,
+            };
+        }
     }
 
     if c_max >= t.wrapper_containment_char5 && w_ratio >= t.partial_max_word_ratio {
@@ -599,12 +687,23 @@ pub fn detect_duplicates(items: &[DedupItem], rules: &DedupRules) -> DedupReport
         }
     }
 
+    let mut decoded_sigs: Vec<Option<[u32; NUM_PERM]>> = vec![None; items.len()];
+    let mut anchors_sigs: Vec<Option<u64>> = vec![None; items.len()];
+    for &idx in &text_indices {
+        if let Some(ref sk) = items[idx].sketch {
+            decoded_sigs[idx] = Some(decode_minhash(&sk.minhash_u32));
+            anchors_sigs[idx] = anchors_signature_hash(&sk.anchors);
+        }
+    }
+
     if text_indices.len() >= 2 {
+        const SMALL_BUCKET_LIMIT: usize = 24;
+        const ANCHOR_GROUP_STAR_THRESHOLD: usize = 32;
+        const MAX_OUTLIERS_PER_BUCKET: usize = 32;
         let mut lsh_16x8: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
         let mut lsh_32x4: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
         for &idx in &text_indices {
-            if let Some(ref sk) = items[idx].sketch {
-                let sig = decode_minhash(&sk.minhash_u32);
+            if let Some(sig) = decoded_sigs[idx] {
                 for band in 0..16 {
                     let h = band_hash(&sig, band, 8);
                     lsh_16x8.entry((band, h)).or_default().push(idx);
@@ -617,23 +716,111 @@ pub fn detect_duplicates(items: &[DedupItem], rules: &DedupRules) -> DedupReport
         }
         for table in [&lsh_16x8, &lsh_32x4] {
             for bucket in table.values() {
-                if bucket.len() < 2 || bucket.len() > 256 {
+                if bucket.len() < 2 {
                     continue;
                 }
-                for i in 0..bucket.len() {
-                    for j in (i + 1)..bucket.len() {
-                        let a = bucket[i];
-                        let b = bucket[j];
-                        let key = (a.min(b), a.max(b));
-                        if !pair_verdicts.contains_key(&key) {
-                            candidate_pairs.insert(key);
+                if bucket.len() <= SMALL_BUCKET_LIMIT {
+                    for i in 0..bucket.len() {
+                        for j in (i + 1)..bucket.len() {
+                            let a = bucket[i];
+                            let b = bucket[j];
+                            let key = (a.min(b), a.max(b));
+                            if !pair_verdicts.contains_key(&key) {
+                                candidate_pairs.insert(key);
+                            }
                         }
+                    }
+                    continue;
+                }
+
+                let mut by_anchor: HashMap<Option<u64>, Vec<usize>> = HashMap::new();
+                let mut wcounts: Vec<usize> = Vec::with_capacity(bucket.len());
+                for &idx in bucket {
+                    by_anchor.entry(anchors_sigs[idx]).or_default().push(idx);
+                    if let Some(ref sk) = items[idx].sketch {
+                        wcounts.push(sk.word_count);
+                    }
+                }
+                for (anchor_opt, group) in &by_anchor {
+                    if group.len() < 2 {
+                        continue;
+                    }
+                    if anchor_opt.is_none() || group.len() > ANCHOR_GROUP_STAR_THRESHOLD {
+                        let anchor = group[0];
+                        for &other in group.iter().skip(1).take(128) {
+                            let key = (anchor.min(other), anchor.max(other));
+                            if !pair_verdicts.contains_key(&key) {
+                                candidate_pairs.insert(key);
+                            }
+                        }
+                    } else {
+                        for i in 0..group.len() {
+                            for j in (i + 1)..group.len() {
+                                let a = group[i];
+                                let b = group[j];
+                                let key = (a.min(b), a.max(b));
+                                if !pair_verdicts.contains_key(&key) {
+                                    candidate_pairs.insert(key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                wcounts.sort_unstable();
+                let median_w = wcounts.get(wcounts.len() / 2).copied().unwrap_or(0);
+                let outliers: Vec<usize> = bucket
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let wc = items[idx].sketch.as_ref().map(|s| s.word_count).unwrap_or(0);
+                        let diff = wc.abs_diff(median_w);
+                        median_w > 0 && diff * 100 >= median_w * 15
+                    })
+                    .take(MAX_OUTLIERS_PER_BUCKET)
+                    .collect();
+                for &out_idx in &outliers {
+                    let Some(ref sk_out) = items[out_idx].sketch else {
+                        continue;
+                    };
+                    for &other in bucket.iter().take(256) {
+                        if other == out_idx {
+                            continue;
+                        }
+                        let Some(ref sk_other) = items[other].sketch else {
+                            continue;
+                        };
+                        let subset_match = sk_out.anchors.is_empty()
+                            || sk_other.anchors.is_empty()
+                            || sk_out.anchors.is_subset(&sk_other.anchors)
+                            || sk_other.anchors.is_subset(&sk_out.anchors);
+                        if subset_match {
+                            let key = (out_idx.min(other), out_idx.max(other));
+                            if !pair_verdicts.contains_key(&key) {
+                                candidate_pairs.insert(key);
+                            }
+                        }
+                    }
+                }
+
+                let mut distinct_anchor_reps: Vec<usize> = by_anchor
+                    .iter()
+                    .filter_map(|(k, v)| k.and_then(|_| v.first().copied()))
+                    .take(2)
+                    .collect();
+                if distinct_anchor_reps.len() == 2 {
+                    distinct_anchor_reps.sort_unstable();
+                    let key = (distinct_anchor_reps[0], distinct_anchor_reps[1]);
+                    if !pair_verdicts.contains_key(&key) {
+                        candidate_pairs.insert(key);
                     }
                 }
             }
         }
     }
 
+    let mut precomputed: Vec<Option<PrecomputedDocHashes>> =
+        (0..items.len()).map(|_| None).collect();
     let mut evaluated = pair_verdicts.len();
     for (idx_a, idx_b) in candidate_pairs {
         if pair_verdicts.contains_key(&(idx_a, idx_b)) {
@@ -642,12 +829,50 @@ pub fn detect_duplicates(items: &[DedupItem], rules: &DedupRules) -> DedupReport
         let (Some(ref sk_a), Some(ref sk_b)) = (&items[idx_a].sketch, &items[idx_b].sketch) else {
             continue;
         };
-        let (pa, sa, pb, sb) = if items[idx_a].rel_path <= items[idx_b].rel_path {
-            (&items[idx_a].rel_path, sk_a, &items[idx_b].rel_path, sk_b)
-        } else {
-            (&items[idx_b].rel_path, sk_b, &items[idx_a].rel_path, sk_a)
+        if sk_a.normalized_hash != sk_b.normalized_hash {
+            let max_w = sk_a.word_count.max(sk_b.word_count);
+            let w_ratio = if max_w == 0 {
+                1.0
+            } else {
+                (sk_a.word_count.min(sk_b.word_count) as f64) / (max_w as f64)
+            };
+            if w_ratio >= rules.thresholds.partial_max_word_ratio {
+                if let (Some(sig_a), Some(sig_b)) = (decoded_sigs[idx_a], decoded_sigs[idx_b]) {
+                    if minhash_jaccard_est(&sig_a, &sig_b) < 0.22 {
+                        continue;
+                    }
+                }
+            }
+        }
+        if precomputed[idx_a].is_none() {
+            precomputed[idx_a] = Some(PrecomputedDocHashes::from_normalized(&sk_a.normalized_text));
+        }
+        if precomputed[idx_b].is_none() {
+            precomputed[idx_b] = Some(PrecomputedDocHashes::from_normalized(&sk_b.normalized_text));
+        }
+        let (Some(ref ha), Some(ref hb)) = (&precomputed[idx_a], &precomputed[idx_b]) else {
+            continue;
         };
-        let verdict = classify_text_pair(pa, sa, pb, sb, rules);
+        let (pa, sa, h_a, pb, sb, h_b) = if items[idx_a].rel_path <= items[idx_b].rel_path {
+            (
+                &items[idx_a].rel_path,
+                sk_a,
+                ha,
+                &items[idx_b].rel_path,
+                sk_b,
+                hb,
+            )
+        } else {
+            (
+                &items[idx_b].rel_path,
+                sk_b,
+                hb,
+                &items[idx_a].rel_path,
+                sk_a,
+                ha,
+            )
+        };
+        let verdict = classify_text_pair_fast(pa, sa, h_a, pb, sb, h_b, rules);
         evaluated += 1;
         if verdict.relation == "exact_duplicate" || verdict.relation == "near_duplicate" {
             uf.union(idx_a, idx_b);

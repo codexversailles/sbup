@@ -5,7 +5,8 @@ pub mod pdf;
 pub mod summarize;
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -145,7 +146,63 @@ pub fn is_ocr_candidate_extension(ext: &str) -> bool {
 }
 
 fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn decode_safe_text_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or(' '))
+            .collect();
+        return Some(decoded.trim_start_matches('\u{feff}').to_string());
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        let decoded: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or(' '))
+            .collect();
+        return Some(decoded.trim_start_matches('\u{feff}').to_string());
+    }
+    let sample = &bytes[..bytes.len().min(8192)];
+    if sample.contains(&0u8) {
+        return None;
+    }
+    let bad_ctrl = sample
+        .iter()
+        .filter(|&&b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7F)
+        .count();
+    if sample.len() >= 16 && bad_ctrl * 50 > sample.len() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(bytes)
+            .trim_start_matches('\u{feff}')
+            .to_string(),
+    )
 }
 
 fn header_footer_key(line: &str) -> String {
@@ -375,7 +432,12 @@ pub fn extract_document(
         DEFAULT_MAX_FILE_BYTES
     };
 
-    let (raw_text, pages_opt) = if raw_bytes <= max_bytes {
+    let (raw_text, pages_opt) = if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+        let mut buf = Vec::with_capacity(raw_bytes.min(max_bytes) as usize);
+        File::open(abs_path)?.take(max_bytes).read_to_end(&mut buf)?;
+        let s = decode_safe_text_bytes(&buf).unwrap_or_default();
+        (s, None)
+    } else if raw_bytes <= max_bytes {
         let bytes = fs::read(abs_path)?;
         if PDF_EXTENSIONS.contains(&ext.as_str()) {
             let (joined, pages) = extract_pdf_bytes(&bytes);
@@ -386,11 +448,6 @@ pub fn extract_document(
             (extract_xlsx_bytes(&bytes).unwrap_or_default(), None)
         } else if ext == "pptx" {
             (extract_pptx_bytes(&bytes).unwrap_or_default(), None)
-        } else if TEXT_EXTENSIONS.contains(&ext.as_str()) {
-            let s = String::from_utf8_lossy(&bytes)
-                .trim_start_matches('\u{feff}')
-                .to_string();
-            (s, None)
         } else {
             (String::new(), None)
         }

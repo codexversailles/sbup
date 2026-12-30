@@ -10,9 +10,9 @@ use sbup_contracts::{
     PlannedOperationV2, SchemaError,
 };
 use sbup_ntfs::{
-    NtfsGuardError, ResolveOptions, canonicalize_root, compute_bytes_sha256,
-    compute_journal_fingerprint, constant_time_hex_eq, is_reparse_or_symlink,
-    prune_empty_ancestors, safe_resolve_under_root,
+    FAST_FINGERPRINT_THRESHOLD_BYTES, INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions,
+    canonicalize_root, compute_bytes_sha256, compute_journal_fingerprint, constant_time_hex_eq,
+    is_reparse_or_symlink, prune_empty_ancestors, safe_resolve_under_root,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -321,6 +321,71 @@ fn file_mtime_ns(path: &Path) -> Result<i64, JournalError> {
         .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0))
+}
+
+fn create_dirs_tracking_new(
+    root: &Path,
+    dst_rel_path: &str,
+    created: &mut Vec<String>,
+    created_keys: &mut HashSet<String>,
+) -> Result<(), JournalError> {
+    let parent = parent_rel(dst_rel_path);
+    if parent.is_empty() {
+        return Ok(());
+    }
+    let mut cur_abs = root.to_path_buf();
+    let mut rel_accum = String::new();
+    for seg in parent.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur_abs.push(seg);
+        if !rel_accum.is_empty() {
+            rel_accum.push('/');
+        }
+        rel_accum.push_str(seg);
+        if fs::symlink_metadata(&cur_abs).is_err() {
+            fs::create_dir(&cur_abs)?;
+            let key = rel_key(&rel_accum);
+            if created_keys.insert(key) {
+                created.push(rel_accum.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_created_dirs_if_empty(root: &Path, created_dirs: &[String]) {
+    let mut sorted: Vec<&str> = created_dirs.iter().map(String::as_str).collect();
+    sorted.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| b.len().cmp(&a.len()))
+    });
+    for dir_rel in sorted {
+        let Ok((_, abs_dir)) = safe_resolve_under_root(
+            root,
+            dir_rel,
+            ResolveOptions {
+                allow_dot: false,
+                allow_internal: false,
+                allow_quarantine: true,
+            },
+        ) else {
+            continue;
+        };
+        if !abs_dir.is_dir() || is_reparse_or_symlink(&abs_dir) {
+            continue;
+        }
+        let is_empty = match fs::read_dir(&abs_dir) {
+            Ok(mut it) => it.next().is_none(),
+            Err(_) => false,
+        };
+        if is_empty {
+            let _ = fs::remove_dir(&abs_dir);
+        }
+    }
 }
 
 struct ResolvedPreflightOp {
@@ -644,7 +709,11 @@ impl UndoJournalManager {
                 )));
             }
             let live = compute_journal_fingerprint(&src_abs)?;
+            let mtime_changed = op.size_bytes > FAST_FINGERPRINT_THRESHOLD_BYTES
+                && op.mtime_ns > 0
+                && file_mtime_ns(&src_abs)? != op.mtime_ns;
             if live.size_bytes != op.size_bytes
+                || mtime_changed
                 || !constant_time_hex_eq(&live.sha256, &op.sha256_before)
             {
                 return Err(JournalError::ToctouConflict(format!(
@@ -663,6 +732,8 @@ impl UndoJournalManager {
         let now_iso = now_utc_iso();
         let mut completed: Vec<(usize, PlannedOperationV2, PathBuf, PathBuf, String)> =
             Vec::with_capacity(resolved.len());
+        let mut created_dirs: Vec<String> = Vec::new();
+        let mut created_dir_keys: HashSet<String> = HashSet::new();
 
         let exec_result: Result<(), JournalError> = (|| {
             for (idx, item) in resolved.into_iter().enumerate() {
@@ -677,9 +748,12 @@ impl UndoJournalManager {
                     ));
                     continue;
                 }
-                if let Some(parent) = item.dst_abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                create_dirs_tracking_new(
+                    &self.root,
+                    &item.op.new_rel_path,
+                    &mut created_dirs,
+                    &mut created_dir_keys,
+                )?;
                 let is_case_only_rename = item.op.op == OperationKind::Rename
                     && rel_key(&item.op.old_rel_path) == rel_key(&item.op.new_rel_path);
                 if is_case_only_rename {
@@ -728,11 +802,9 @@ impl UndoJournalManager {
                         let _ = fs::create_dir_all(parent);
                     }
                     let _ = fs::rename(&dst_abs, &src_abs);
-                    if let Some(parent) = dst_abs.parent() {
-                        prune_empty_ancestors(parent, &self.root);
-                    }
                 }
             }
+            remove_created_dirs_if_empty(&self.root, &created_dirs);
             if let Ok(conn) = self.open_connection() {
                 let _ = conn.execute(
                     "UPDATE manifests SET status = 'FAILED' WHERE manifest_id = ?1",
@@ -773,6 +845,12 @@ impl UndoJournalManager {
                     )?;
                 }
             }
+        }
+        for dir_rel in &created_dirs {
+            tx.execute(
+                "INSERT OR IGNORE INTO tx_created_dirs(tx_id, dir_rel_path) VALUES (?1, ?2)",
+                params![tx_id, dir_rel],
+            )?;
         }
         tx.execute(
             "UPDATE manifests SET status = 'APPLIED', applied_at = ?1, tx_id = ?2
@@ -826,6 +904,13 @@ impl UndoJournalManager {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
+        let mut dir_stmt = conn.prepare(
+            "SELECT dir_rel_path FROM tx_created_dirs WHERE tx_id = ?1",
+        )?;
+        let created_dirs: Vec<String> = dir_stmt
+            .query_map(params![tx_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(dir_stmt);
         drop(conn);
 
         if rows.is_empty() {
@@ -938,8 +1023,13 @@ impl UndoJournalManager {
                 } else {
                     fs::rename(&row.cur_abs, &row.old_abs)?;
                 }
-                if let Some(parent) = row.cur_abs.parent() {
-                    prune_empty_ancestors(parent, &self.root);
+                if row.op == OperationKind::Quarantine && created_dirs.is_empty() {
+                    if let Some(parent) = row.cur_abs.parent() {
+                        let q_root = self.root.join(INTERNAL_QUARANTINE_DIR);
+                        if q_root.is_dir() {
+                            prune_empty_ancestors(parent, &q_root);
+                        }
+                    }
                 }
             }
             restored.push(UndoneOpReceipt {
@@ -950,6 +1040,7 @@ impl UndoJournalManager {
                 tag_value: row.tag_value,
             });
         }
+        remove_created_dirs_if_empty(&self.root, &created_dirs);
 
         let mut conn = self.open_connection()?;
         let tx = conn.transaction()?;

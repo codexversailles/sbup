@@ -9,7 +9,8 @@ use sbup_api::{EngineCommand, EngineEvent, SearchHitView, SearchQuery, UiPrefs};
 use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
     AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason, DryRunManifestV2, ManifestKind,
-    OperationKind, PlannedOperationV2, RoutePlanV2, RouteSource,
+    OperationKind, PlannedOperationV2, RoutePlanV2, RouteSource, is_valid_file_slot,
+    is_valid_folder_slot,
 };
 use sbup_extract::{
     ExtractError, extract_document, is_media_lane_candidate_ext, is_ocr_image_extension,
@@ -25,8 +26,8 @@ use sbup_journal::{
     UndoReceipt, generate_id,
 };
 use sbup_ntfs::{
-    INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions, canonicalize_root,
-    detect_protected_bundles, find_enclosing_bundle, safe_resolve_under_root,
+    BLOCKED_OPEN_EXTENSIONS, INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions,
+    canonicalize_root, detect_protected_bundles, find_enclosing_bundle, safe_resolve_under_root,
     sanitize_filename_slug, validate_open_file_target, validate_relative_path,
 };
 use sbup_router::{
@@ -244,25 +245,25 @@ fn today_utc_iso() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-fn validate_rename_filename(new_stem: &str, ext: &str) -> Result<String, EngineError> {
-    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    if clean_ext.is_empty() {
-        return Err(EngineError::InvalidArgument(
-            "source missing extension".to_string(),
-        ));
-    }
+fn validate_rename_filename(new_stem: &str, ext: Option<&str>) -> Result<String, EngineError> {
+    let clean_ext = ext
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
     let mut stem = new_stem.trim().to_string();
-    let suffix = format!(".{clean_ext}");
-    if stem.to_ascii_lowercase().ends_with(&suffix) && stem.len() > suffix.len() {
-        stem.truncate(stem.len() - suffix.len());
-        stem = stem.trim().to_string();
+    if let Some(ref e) = clean_ext {
+        let suffix = format!(".{e}");
+        if stem.to_ascii_lowercase().ends_with(&suffix) && stem.len() > suffix.len() {
+            stem.truncate(stem.len() - suffix.len());
+            stem = stem.trim().to_string();
+        }
     }
     if stem.is_empty()
+        || stem == "."
+        || stem == ".."
         || stem.len() > 120
         || stem.contains('/')
         || stem.contains('\\')
         || stem.contains(':')
-        || stem.contains("..")
         || stem.ends_with('.')
         || stem.ends_with(' ')
         || stem.chars().any(|c| {
@@ -273,9 +274,279 @@ fn validate_rename_filename(new_stem: &str, ext: &str) -> Result<String, EngineE
             "invalid rename stem: {new_stem:?}"
         )));
     }
-    let candidate = format!("{stem}.{clean_ext}");
+    let candidate = match clean_ext {
+        Some(e) => format!("{stem}.{e}"),
+        None => {
+            if let Some(added_ext) = Path::new(&stem)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+            {
+                if BLOCKED_OPEN_EXTENSIONS.contains(&added_ext.as_str()) {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "disallowed executable extension in rename target: {new_stem:?}"
+                    )));
+                }
+                return Err(EngineError::InvalidArgument(format!(
+                    "cannot add extension when renaming extensionless file: {new_stem:?}"
+                )));
+            }
+            stem
+        }
+    };
     validate_relative_path(&candidate, ResolveOptions::default())?;
     Ok(candidate)
+}
+
+fn is_slot_literal(value: &str) -> bool {
+    let up = value.trim().to_ascii_uppercase();
+    is_valid_folder_slot(&up) || is_valid_file_slot(&up)
+}
+
+fn starts_with_undo_verb(command: &str) -> bool {
+    let first = command
+        .trim_start()
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    matches!(
+        first.as_str(),
+        "undo" | "revert" | "rollback" | "restore" | "ibalik" | "bawiin"
+    )
+}
+
+fn split_before_last_prep(command: &str) -> (&str, Option<&str>) {
+    let lower = command.to_lowercase();
+    let seps = [
+        " padulong sa ",
+        " papunta sa ",
+        " into ",
+        " to ",
+        " as ",
+        " sa ",
+        " padulong ",
+        " papunta ",
+    ];
+    let mut best: Option<(usize, usize)> = None;
+    for sep in seps {
+        if let Some(pos) = lower.rfind(sep) {
+            if best.map(|(b, _)| pos > b).unwrap_or(true) {
+                best = Some((pos, sep.len()));
+            }
+        }
+    }
+    match best {
+        Some((pos, slen)) => (&command[..pos], Some(&command[pos + slen..])),
+        None => (command, None),
+    }
+}
+
+fn looks_like_explicit_filename_token(tok: &str) -> bool {
+    if tok.is_empty()
+        || tok.starts_with('.')
+        || tok.ends_with('.')
+        || tok.contains('\\')
+        || tok.contains(':')
+    {
+        return false;
+    }
+    let Some((stem, ext)) = tok.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 8 {
+        return false;
+    }
+    ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn contains_basename_in_text(haystack_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack_low[start..].find(needle_low) {
+        let abs = start + pos;
+        let end = abs + needle_low.len();
+        let left_ok = abs == 0
+            || haystack_low[..abs]
+                .chars()
+                .next_back()
+                .map(|c| !c.is_alphanumeric())
+                .unwrap_or(true);
+        let right_ok = end >= haystack_low.len()
+            || haystack_low[end..]
+                .chars()
+                .next()
+                .map(|c| !c.is_alphanumeric())
+                .unwrap_or(true);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle_low.chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    false
+}
+
+fn extract_explicit_filename_mention(command: &str, slots: &CandidateSlots) -> Option<String> {
+    let (lhs, _) = split_before_last_prep(command);
+    let lhs_low = lhs.to_lowercase();
+    let mut best_inv: Option<&str> = None;
+    for base_low in slots.basename_to_paths.keys() {
+        if base_low.chars().count() < 2
+            || matches!(
+                base_low.as_str(),
+                "move" | "put" | "rename" | "tag" | "open" | "summarize" | "file" | "the" | "my" | "all"
+            )
+        {
+            continue;
+        }
+        if contains_basename_in_text(&lhs_low, base_low) {
+            if best_inv.map(|b| base_low.len() > b.len()).unwrap_or(true) {
+                best_inv = Some(base_low.as_str());
+            }
+        }
+    }
+    if let Some(found) = best_inv {
+        return Some(found.to_string());
+    }
+    for raw_tok in lhs.split_whitespace() {
+        let cleaned = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '?' | '!'));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let base = cleaned.rsplit('/').next().unwrap_or(cleaned);
+        if looks_like_explicit_filename_token(base) {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+fn verify_single_file_target(
+    command: &str,
+    slots: &CandidateSlots,
+    slot_id: &str,
+) -> Result<String, (AbstainReason, Option<String>)> {
+    let resolved = SbupEngine::resolve_slot_file(slots, slot_id);
+    let (lhs, _) = split_before_last_prep(command);
+    let lhs_low = lhs.to_lowercase();
+    if let Some(ref src_rel) = resolved {
+        let res_base = src_rel.rsplit('/').next().unwrap_or(src_rel).to_lowercase();
+        if contains_basename_in_text(&lhs_low, &res_base) {
+            return Ok(src_rel.clone());
+        }
+    }
+    if let Some(explicit_name) = extract_explicit_filename_mention(command, slots) {
+        let exp_low = explicit_name.to_lowercase();
+        if let Some(ref src_rel) = resolved {
+            let res_base = src_rel.rsplit('/').next().unwrap_or(src_rel).to_lowercase();
+            if res_base == exp_low {
+                return Ok(src_rel.clone());
+            }
+        }
+        match slots.basename_to_paths.get(&exp_low) {
+            None => {
+                return Err((
+                    AbstainReason::MissingFile,
+                    Some(format!(
+                        "File {explicit_name:?} was not found in the indexed workspace."
+                    )),
+                ));
+            }
+            Some(paths) if paths.len() == 1 => {
+                return Ok(paths[0].clone());
+            }
+            Some(paths) => {
+                let cmd_low = command.to_lowercase();
+                let mut parent_hits: Vec<&String> = paths
+                    .iter()
+                    .filter(|p| {
+                        p.rsplit_once('/')
+                            .map(|(par, _)| {
+                                cmd_low.contains(&par.to_lowercase())
+                                    || par
+                                        .rsplit('/')
+                                        .next()
+                                        .map(|seg| seg.len() >= 2 && cmd_low.contains(&seg.to_lowercase()))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if parent_hits.len() == 1 {
+                    return Ok(parent_hits.remove(0).clone());
+                }
+                return Err((
+                    AbstainReason::AmbiguousFile,
+                    Some(format!(
+                        "Multiple files named {explicit_name:?} exist; specify which folder."
+                    )),
+                ));
+            }
+        }
+    }
+    resolved.ok_or((AbstainReason::MissingFile, None))
+}
+
+fn extract_nested_destination_override(command: &str, resolved_dst: Option<&str>) -> Option<String> {
+    let (_, rhs_opt) = split_before_last_prep(command);
+    let rhs = rhs_opt?.trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    let trimmed = rhs
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ',' | ';' | '?' | '!'))
+        .trim();
+    let cand = trimmed
+        .strip_prefix("folder ")
+        .or_else(|| trimmed.strip_prefix("the "))
+        .or_else(|| trimmed.strip_prefix("directory "))
+        .unwrap_or(trimmed)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '?' | '!'));
+    if !cand.contains('/') {
+        return None;
+    }
+    let norm = validate_relative_path(cand, ResolveOptions::default()).ok()?;
+    if let Some(dst) = resolved_dst {
+        let dst_low = dst.to_lowercase();
+        let norm_low = norm.to_lowercase();
+        if norm_low.starts_with(&format!("{dst_low}/")) {
+            let suffix = &norm[dst.len()..];
+            return Some(format!("{dst}{suffix}"));
+        }
+    }
+    Some(norm)
+}
+
+fn parse_direct_rename_command(command: &str, slots: &CandidateSlots) -> Option<(String, String)> {
+    let first = command
+        .trim_start()
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(first.as_str(), "rename" | "palitan" | "usba") {
+        return None;
+    }
+    let (lhs, rhs_opt) = split_before_last_prep(command);
+    let rhs = rhs_opt?.trim();
+    let new_stem = rhs
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '?' | '!'));
+    if new_stem.is_empty() || is_slot_literal(new_stem) {
+        return None;
+    }
+    let explicit = extract_explicit_filename_mention(lhs, slots)?;
+    let paths = slots.basename_to_paths.get(&explicit.to_lowercase())?;
+    if paths.len() != 1 {
+        return None;
+    }
+    Some((paths[0].clone(), new_stem.to_string()))
 }
 
 pub fn is_destructive_command(text: &str) -> bool {
@@ -300,15 +571,20 @@ fn has_undo_keyword(text: &str) -> bool {
 
 fn has_unsafe_rename_target_syntax(command: &str) -> bool {
     let lower = command.to_lowercase();
-    let target_part = [" to ", " into ", " as ", " sa ", " ng "]
+    let Some(target_part) = [" to ", " into ", " as ", " sa "]
         .iter()
         .filter_map(|sep| lower.rsplit_once(sep).map(|(_, rhs)| rhs))
         .next()
-        .unwrap_or(lower.as_str());
-    target_part.contains("..")
-        || target_part.contains('\\')
-        || target_part.contains('/')
-        || target_part.contains(':')
+    else {
+        return false;
+    };
+    if target_part.contains('\\') || target_part.contains('/') || target_part.contains(':') {
+        return true;
+    }
+    target_part.split_whitespace().any(|tok| {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+        trimmed == ".." || trimmed == "."
+    })
 }
 
 pub fn build_airgapped_slot_prompt(command: &str, slots: &CandidateSlots) -> String {
@@ -596,10 +872,7 @@ impl SbupEngine {
         let journal = self.journal()?;
         let (norm_old, abs_old) =
             safe_resolve_under_root(store.root(), old_rel_path, ResolveOptions::default())?;
-        let ext = abs_old
-            .extension()
-            .and_then(|e| e.to_str())
-            .ok_or_else(|| EngineError::InvalidArgument("source missing extension".to_string()))?;
+        let ext = abs_old.extension().and_then(|e| e.to_str());
         let safe_name = validate_rename_filename(new_stem, ext)?;
         let new_rel = match norm_old.rsplit_once('/') {
             Some((parent, _)) => format!("{parent}/{safe_name}"),
@@ -691,7 +964,9 @@ impl SbupEngine {
         date_to: Option<&str>,
         ext: Option<&str>,
         target_folder: &str,
-    ) -> Result<Option<DryRunManifestV2>, EngineError> {
+    ) -> Result<(Option<DryRunManifestV2>, usize), EngineError> {
+        const MAX_FIND_AND_MOVE_SEARCH: usize = 500;
+        const MAX_FIND_AND_MOVE_BATCH: usize = 50;
         let store = self.index()?;
         let journal = self.journal()?;
         let norm_folder = validate_relative_path(target_folder, ResolveOptions::default())?;
@@ -709,7 +984,7 @@ impl SbupEngine {
             date_from: date_from.map(str::to_string),
             date_to: date_to.map(str::to_string),
             ext: ext.map(str::to_string),
-            top_k: 50,
+            top_k: MAX_FIND_AND_MOVE_SEARCH,
         }) {
             for hit in resp.hits {
                 let k = hit.rel_path.to_ascii_lowercase();
@@ -718,10 +993,19 @@ impl SbupEngine {
                 }
             }
         }
-        if matched_paths.is_empty() || ext.is_some() || date_from.is_some() || date_to.is_some() {
-            if let Ok(meta_hits) =
-                store.search_inventory_metadata(query, ext, date_from, date_to, 50)
-            {
+        if matched_paths.is_empty()
+            || matched_paths.len() < MAX_FIND_AND_MOVE_SEARCH
+            || ext.is_some()
+            || date_from.is_some()
+            || date_to.is_some()
+        {
+            if let Ok(meta_hits) = store.search_inventory_metadata(
+                query,
+                ext,
+                date_from,
+                date_to,
+                MAX_FIND_AND_MOVE_SEARCH,
+            ) {
                 for rel in meta_hits {
                     let k = rel.to_ascii_lowercase();
                     if seen_matched.insert(k) {
@@ -731,15 +1015,20 @@ impl SbupEngine {
             }
         }
 
+        let movable_paths: Vec<String> = matched_paths
+            .into_iter()
+            .filter(|src_rel| {
+                if find_enclosing_bundle(src_rel, &protected_bundles).is_some() {
+                    return false;
+                }
+                let cur_parent = src_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                !cur_parent.eq_ignore_ascii_case(&norm_folder)
+            })
+            .collect();
+        let total_movable = movable_paths.len();
+
         let mut ops: Vec<PlannedOperationV2> = Vec::new();
-        for src_rel in matched_paths.into_iter().take(50) {
-            if find_enclosing_bundle(&src_rel, &protected_bundles).is_some() {
-                continue;
-            }
-            let cur_parent = src_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            if cur_parent.eq_ignore_ascii_case(&norm_folder) {
-                continue;
-            }
+        for src_rel in movable_paths.into_iter().take(MAX_FIND_AND_MOVE_BATCH) {
             let base = src_rel.rsplit('/').next().unwrap_or(&src_rel);
             let (stem, ext_part) = base
                 .rsplit_once('.')
@@ -774,9 +1063,12 @@ impl SbupEngine {
             }
         }
         if ops.is_empty() {
-            return Ok(None);
+            return Ok((None, total_movable));
         }
-        Ok(Some(journal.save_manifest(ManifestKind::FindAndMove, ops)?))
+        Ok((
+            Some(journal.save_manifest(ManifestKind::FindAndMove, ops)?),
+            total_movable,
+        ))
     }
 
     pub fn propose_command_plan(&self, command: &str) -> Result<CommandPlanOutcome, EngineError> {
@@ -876,6 +1168,32 @@ impl SbupEngine {
         let mut undo_tx_id: Option<String> = None;
         let mut note: Option<String> = None;
 
+        if starts_with_undo_verb(command)
+            && !matches!(
+                plan,
+                ActionPlanV2::ProposeUndo { .. } | ActionPlanV2::CannotAnswer { .. }
+            )
+        {
+            let target = extract_explicit_filename_mention(command, &slots)
+                .unwrap_or_else(|| "last".to_string());
+            plan = ActionPlanV2::ProposeUndo { target };
+        }
+
+        if matches!(plan, ActionPlanV2::FindAndMove { .. }) {
+            if let Some((src_rel, new_stem)) = parse_direct_rename_command(command, &slots) {
+                let slot_id = slots
+                    .file_slots
+                    .iter()
+                    .find(|(_, rel)| rel == &src_rel)
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| "F0".to_string());
+                plan = ActionPlanV2::ProposeRename {
+                    file_slot: slot_id,
+                    new_stem,
+                };
+            }
+        }
+
         match plan.clone() {
             ActionPlanV2::SearchFiles {
                 query,
@@ -897,12 +1215,15 @@ impl SbupEngine {
                 file_slot,
                 folder_slot,
                 new_folder,
-            } => {
-                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
-                    let dst = folder_slot
+            } => match verify_single_file_target(command, &slots, &file_slot) {
+                Ok(src_rel) => {
+                    let clean_new_folder = new_folder.filter(|f| !is_slot_literal(f));
+                    let base_dst = folder_slot
                         .as_deref()
                         .and_then(|d| Self::resolve_slot_folder(&slots, d))
-                        .or(new_folder);
+                        .or(clean_new_folder);
+                    let dst = extract_nested_destination_override(command, base_dst.as_deref())
+                        .or(base_dst);
                     if let Some(target_folder) = dst {
                         match self.propose_move_plan(&src_rel, &target_folder, "command_move") {
                             Ok(m) => {
@@ -919,12 +1240,12 @@ impl SbupEngine {
                             reason: AbstainReason::MissingDestination,
                         };
                     }
-                } else {
-                    plan = ActionPlanV2::AskUser {
-                        reason: AbstainReason::MissingFile,
-                    };
                 }
-            }
+                Err((reason, msg)) => {
+                    plan = ActionPlanV2::AskUser { reason };
+                    note = msg;
+                }
+            },
             ActionPlanV2::FindAndMove {
                 query,
                 date_from,
@@ -933,18 +1254,29 @@ impl SbupEngine {
                 folder_slot,
                 new_folder,
             } => {
-                let dst = folder_slot
+                let clean_new_folder = new_folder.filter(|f| !is_slot_literal(f));
+                let base_dst = folder_slot
                     .as_deref()
                     .and_then(|d| Self::resolve_slot_folder(&slots, d))
-                    .or(new_folder);
+                    .or(clean_new_folder);
+                let dst = extract_nested_destination_override(command, base_dst.as_deref())
+                    .or(base_dst);
                 if let Some(target_folder) = dst {
-                    if let Some(m) = self.propose_find_and_move_plan(
+                    let (maybe_manifest, total_movable) = self.propose_find_and_move_plan(
                         &query,
                         date_from.as_deref(),
                         date_to.as_deref(),
                         ext.as_deref(),
                         &target_folder,
-                    )? {
+                    )?;
+                    if let Some(m) = maybe_manifest {
+                        if total_movable > m.operations.len() {
+                            note = Some(format!(
+                                "Planned first {} of {} matching files (apply this batch and repeat for the rest).",
+                                m.operations.len(),
+                                total_movable
+                            ));
+                        }
                         manifest = Some(m);
                     } else {
                         plan = ActionPlanV2::AskUser {
@@ -1014,41 +1346,48 @@ impl SbupEngine {
                         "Blocked unsafe rename target containing path separators or traversal."
                             .to_string(),
                     );
-                } else if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
-                    match self.propose_rename_plan(&src_rel, &new_stem) {
-                        Ok(m) => {
-                            resolved_source = Some(src_rel);
-                            manifest = Some(m);
-                        }
-                        Err(EngineError::Ntfs(e)) => {
-                            plan = ActionPlanV2::CannotAnswer {
-                                reason: CannotAnswerReason::UnsupportedOperation,
-                            };
-                            resolved_source = Some(src_rel);
-                            note = Some(format!("Blocked unsafe rename: {e}"));
-                        }
-                        Err(EngineError::InvalidArgument(msg)) => {
-                            plan = ActionPlanV2::CannotAnswer {
-                                reason: CannotAnswerReason::UnsupportedOperation,
-                            };
-                            resolved_source = Some(src_rel);
-                            note = Some(format!("Blocked unsafe rename: {msg}"));
-                        }
-                        Err(EngineError::Journal(JournalError::NoopOperation(msg))) => {
-                            resolved_source = Some(src_rel);
-                            note = Some(msg);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
+                } else if is_slot_literal(&new_stem) {
                     plan = ActionPlanV2::AskUser {
-                        reason: AbstainReason::MissingFile,
+                        reason: AbstainReason::VagueRequest,
                     };
+                    note = Some("Please provide an explicit new filename for rename.".to_string());
+                } else {
+                    match verify_single_file_target(command, &slots, &file_slot) {
+                        Ok(src_rel) => match self.propose_rename_plan(&src_rel, &new_stem) {
+                            Ok(m) => {
+                                resolved_source = Some(src_rel);
+                                manifest = Some(m);
+                            }
+                            Err(EngineError::Ntfs(e)) => {
+                                plan = ActionPlanV2::CannotAnswer {
+                                    reason: CannotAnswerReason::UnsupportedOperation,
+                                };
+                                resolved_source = Some(src_rel);
+                                note = Some(format!("Blocked unsafe rename: {e}"));
+                            }
+                            Err(EngineError::InvalidArgument(msg)) => {
+                                plan = ActionPlanV2::CannotAnswer {
+                                    reason: CannotAnswerReason::UnsupportedOperation,
+                                };
+                                resolved_source = Some(src_rel);
+                                note = Some(format!("Blocked unsafe rename: {msg}"));
+                            }
+                            Err(EngineError::Journal(JournalError::NoopOperation(msg))) => {
+                                resolved_source = Some(src_rel);
+                                note = Some(msg);
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        Err((reason, msg)) => {
+                            plan = ActionPlanV2::AskUser { reason };
+                            note = msg;
+                        }
+                    }
                 }
             }
             ActionPlanV2::TagFiles { file_slot, tag } => {
-                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
-                    match self.propose_tag_plan(&src_rel, &tag) {
+                match verify_single_file_target(command, &slots, &file_slot) {
+                    Ok(src_rel) => match self.propose_tag_plan(&src_rel, &tag) {
                         Ok(m) => {
                             resolved_source = Some(src_rel);
                             manifest = Some(m);
@@ -1057,16 +1396,16 @@ impl SbupEngine {
                             resolved_source = Some(src_rel);
                             note = Some(e.to_string());
                         }
+                    },
+                    Err((reason, msg)) => {
+                        plan = ActionPlanV2::AskUser { reason };
+                        note = msg;
                     }
-                } else {
-                    plan = ActionPlanV2::AskUser {
-                        reason: AbstainReason::MissingFile,
-                    };
                 }
             }
             ActionPlanV2::OpenFile { file_slot } => {
-                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
-                    match self.validate_open_file(&src_rel) {
+                match verify_single_file_target(command, &slots, &file_slot) {
+                    Ok(src_rel) => match self.validate_open_file(&src_rel) {
                         Ok((norm_rel, _)) => {
                             resolved_source = Some(norm_rel.clone());
                             note = Some(format!("Safe open target verified: {norm_rel}"));
@@ -1078,22 +1417,24 @@ impl SbupEngine {
                             note = Some(format!("Blocked unsafe executable/open target: {src_rel}"));
                         }
                         Err(e) => return Err(e),
+                    },
+                    Err((reason, msg)) => {
+                        plan = ActionPlanV2::AskUser { reason };
+                        note = msg;
                     }
-                } else {
-                    plan = ActionPlanV2::AskUser {
-                        reason: AbstainReason::MissingFile,
-                    };
                 }
             }
             ActionPlanV2::SummarizeFile { file_slot } => {
-                if let Some(src_rel) = Self::resolve_slot_file(&slots, &file_slot) {
-                    let res = self.summarize_file(&src_rel, 4)?;
-                    resolved_source = Some(src_rel);
-                    summary = Some(res);
-                } else {
-                    plan = ActionPlanV2::AskUser {
-                        reason: AbstainReason::MissingFile,
-                    };
+                match verify_single_file_target(command, &slots, &file_slot) {
+                    Ok(src_rel) => {
+                        let res = self.summarize_file(&src_rel, 4)?;
+                        resolved_source = Some(src_rel);
+                        summary = Some(res);
+                    }
+                    Err((reason, msg)) => {
+                        plan = ActionPlanV2::AskUser { reason };
+                        note = msg;
+                    }
                 }
             }
             ActionPlanV2::FlagDups {

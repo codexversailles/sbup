@@ -55,14 +55,81 @@ fn is_tabular_block(para: &str) -> bool {
     (comma_lines as f32 / lines.len() as f32) >= 0.60
 }
 
+fn clean_summary_input(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn push_bounded_sentence(out: &mut Vec<String>, sent: String) {
+    let trimmed = sent.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.chars().count() <= 480 {
+        out.push(trimmed.to_string());
+        return;
+    }
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let mut emitted = 0usize;
+    for word in trimmed.split_whitespace() {
+        let wlen = word.chars().count();
+        if wlen > 120 {
+            let clipped: String = word.chars().take(120).collect();
+            if cur_len > 0 {
+                out.push(format!("{cur}..."));
+                emitted += 1;
+                cur.clear();
+                cur_len = 0;
+                if emitted >= 12 {
+                    return;
+                }
+            }
+            out.push(format!("{clipped}..."));
+            emitted += 1;
+            if emitted >= 12 {
+                return;
+            }
+            continue;
+        }
+        let add = if cur_len == 0 { wlen } else { wlen + 1 };
+        if cur_len > 0 && cur_len + add > 280 {
+            out.push(format!("{cur}..."));
+            emitted += 1;
+            cur.clear();
+            cur_len = 0;
+            if emitted >= 12 {
+                return;
+            }
+        }
+        if cur_len > 0 {
+            cur.push(' ');
+            cur_len += 1;
+        }
+        cur.push_str(word);
+        cur_len += wlen;
+    }
+    if cur_len >= 20 && emitted < 12 {
+        out.push(cur);
+    }
+}
+
 fn split_sentences(text: &str) -> Vec<String> {
+    let cleaned = clean_summary_input(text);
     let mut sentences = Vec::new();
-    for para in text.split("\n\n") {
+    for para in cleaned.split("\n\n") {
         if is_tabular_block(para) {
             for line in para.lines() {
                 let norm = line.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !norm.is_empty() {
-                    sentences.push(norm);
+                    push_bounded_sentence(&mut sentences, norm);
                 }
             }
             continue;
@@ -84,7 +151,7 @@ fn split_sentences(text: &str) -> Vec<String> {
                 if next_is_space_or_end && !is_decimal && !ends_with_abbreviation(&cur) {
                     let trimmed = cur.trim().to_string();
                     if !trimmed.is_empty() {
-                        sentences.push(trimmed);
+                        push_bounded_sentence(&mut sentences, trimmed);
                     }
                     cur.clear();
                 }
@@ -93,7 +160,7 @@ fn split_sentences(text: &str) -> Vec<String> {
         }
         let tail = cur.trim().to_string();
         if !tail.is_empty() {
-            sentences.push(tail);
+            push_bounded_sentence(&mut sentences, tail);
         }
     }
     sentences
@@ -187,7 +254,12 @@ pub fn summarize_text(title: &str, cleaned_text: &str, max_sentences: usize) -> 
     if candidates.is_empty() {
         return raw_sents
             .into_iter()
-            .filter(|s| s.chars().filter(|c| c.is_alphabetic()).count() >= 5)
+            .filter_map(|s| {
+                let clipped: String = s.chars().take(320).collect();
+                let len = clipped.chars().count();
+                let alpha = clipped.chars().filter(|c| c.is_alphabetic()).count();
+                (alpha >= 5 && len > 0 && (alpha as f32 / len as f32) >= 0.35).then_some(clipped)
+            })
             .take(limit)
             .collect();
     }

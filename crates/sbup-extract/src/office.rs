@@ -5,6 +5,9 @@ use zip::ZipArchive;
 use crate::ExtractError;
 
 const MAX_EMBEDDED_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_XML_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARCHIVE_XML_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EXTRACTED_OFFICE_CHARS: usize = 200_000;
 const MAX_XLSX_SHEETS: usize = 20;
 const MAX_XLSX_ROWS_PER_SHEET: usize = 1500;
 const MAX_PPTX_SLIDES: usize = 60;
@@ -56,12 +59,13 @@ pub(crate) fn extract_xml_paragraphs(
 ) -> Vec<String> {
     let mut paragraphs = Vec::new();
     let mut cur_para = String::new();
+    let mut total_chars = 0usize;
     let mut in_para = false;
     let mut in_text = false;
 
     let bytes = xml.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < bytes.len() && total_chars < MAX_EXTRACTED_OFFICE_CHARS {
         if bytes[i] == b'<' {
             let Some(end_rel) = xml[i..].find('>') else {
                 break;
@@ -88,6 +92,7 @@ pub(crate) fn extract_xml_paragraphs(
                 if is_closing {
                     let trimmed = cur_para.trim().to_string();
                     if !trimmed.is_empty() {
+                        total_chars += trimmed.len();
                         paragraphs.push(trimmed);
                     }
                     cur_para.clear();
@@ -110,20 +115,21 @@ pub(crate) fn extract_xml_paragraphs(
             } else if local == "tc" && is_closing {
                 let trimmed = cur_para.trim().to_string();
                 if !trimmed.is_empty() {
+                    total_chars += trimmed.len();
                     paragraphs.push(trimmed);
                     cur_para.clear();
                 }
             }
         } else {
             let next_tag = xml[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-            if in_para && in_text {
+            if in_para && in_text && cur_para.len() < 32_768 {
                 cur_para.push_str(&unescape_xml(&xml[i..next_tag]));
             }
             i = next_tag;
         }
     }
     let tail = cur_para.trim().to_string();
-    if !tail.is_empty() {
+    if !tail.is_empty() && total_chars < MAX_EXTRACTED_OFFICE_CHARS {
         paragraphs.push(tail);
     }
     paragraphs
@@ -135,15 +141,32 @@ fn numeric_xml_suffix(name: &str) -> u32 {
     digits.parse::<u32>().unwrap_or(u32::MAX)
 }
 
-fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
-    let mut entry = archive.by_name(name).ok()?;
-    let mut xml = String::new();
-    entry.read_to_string(&mut xml).ok()?;
+fn read_zip_text(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    remaining_budget: &mut usize,
+) -> Option<String> {
+    if *remaining_budget == 0 {
+        return None;
+    }
+    let entry = archive.by_name(name).ok()?;
+    let cap = (*remaining_budget).min(MAX_XML_ENTRY_BYTES);
+    let mut buf = Vec::with_capacity(cap.min(65_536));
+    entry.take(cap as u64).read_to_end(&mut buf).ok()?;
+    let was_capped = buf.len() >= cap;
+    *remaining_budget = remaining_budget.saturating_sub(buf.len());
+    let mut xml = String::from_utf8_lossy(&buf).into_owned();
+    if was_capped {
+        if let Some(last_gt) = xml.rfind('>') {
+            xml.truncate(last_gt + 1);
+        }
+    }
     Some(xml)
 }
 
 pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut xml_budget = MAX_ARCHIVE_XML_BUDGET_BYTES;
     let mut headers: Vec<String> = Vec::new();
     let mut footers: Vec<String> = Vec::new();
     let mut has_footnotes = false;
@@ -163,7 +186,7 @@ pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
     headers.sort_by_key(|n| numeric_xml_suffix(n));
     footers.sort_by_key(|n| numeric_xml_suffix(n));
 
-    let body_text = read_zip_text(&mut archive, "word/document.xml")
+    let body_text = read_zip_text(&mut archive, "word/document.xml", &mut xml_budget)
         .map(|xml| extract_xml_paragraphs(&xml, "p", "t").join("\n"))
         .unwrap_or_default();
     let body_alpha = body_text.chars().filter(|c| c.is_alphabetic()).count();
@@ -173,7 +196,7 @@ pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
 
     let mut sections: Vec<String> = Vec::new();
     for h in headers {
-        if let Some(xml) = read_zip_text(&mut archive, &h) {
+        if let Some(xml) = read_zip_text(&mut archive, &h, &mut xml_budget) {
             let paras = extract_xml_paragraphs(&xml, "p", "t");
             if !paras.is_empty() {
                 sections.push(paras.join("\n"));
@@ -184,7 +207,7 @@ pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
         sections.push(body_text);
     }
     if has_footnotes {
-        if let Some(xml) = read_zip_text(&mut archive, "word/footnotes.xml") {
+        if let Some(xml) = read_zip_text(&mut archive, "word/footnotes.xml", &mut xml_budget) {
             let paras = extract_xml_paragraphs(&xml, "p", "t");
             if !paras.is_empty() {
                 sections.push(paras.join("\n"));
@@ -192,7 +215,7 @@ pub fn extract_docx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
         }
     }
     for f in footers {
-        if let Some(xml) = read_zip_text(&mut archive, &f) {
+        if let Some(xml) = read_zip_text(&mut archive, &f, &mut xml_budget) {
             let paras = extract_xml_paragraphs(&xml, "p", "t");
             if !paras.is_empty() {
                 sections.push(paras.join("\n"));
@@ -256,9 +279,13 @@ fn extract_xlsx_sheet_rows(xml: &str, shared_strings: &[String]) -> Vec<String> 
     let mut in_inline_t = false;
     let mut cur_val = String::new();
 
+    let mut total_chars = 0usize;
     let bytes = xml.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && rows.len() < MAX_XLSX_ROWS_PER_SHEET {
+    while i < bytes.len()
+        && rows.len() < MAX_XLSX_ROWS_PER_SHEET
+        && total_chars < MAX_EXTRACTED_OFFICE_CHARS
+    {
         if bytes[i] == b'<' {
             let Some(end_rel) = xml[i..].find('>') else {
                 break;
@@ -285,7 +312,9 @@ fn extract_xlsx_sheet_rows(xml: &str, shared_strings: &[String]) -> Vec<String> 
                 "row" => {
                     if is_closing {
                         if !cur_row.is_empty() {
-                            rows.push(cur_row.join(" | "));
+                            let joined = cur_row.join(" | ");
+                            total_chars += joined.len();
+                            rows.push(joined);
                             cur_row.clear();
                         }
                     } else if !is_self_closing {
@@ -355,10 +384,11 @@ fn extract_xlsx_sheet_rows(xml: &str, shared_strings: &[String]) -> Vec<String> 
 
 pub fn extract_xlsx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let shared_strings = read_zip_text(&mut archive, "xl/sharedStrings.xml")
+    let mut xml_budget = MAX_ARCHIVE_XML_BUDGET_BYTES;
+    let shared_strings = read_zip_text(&mut archive, "xl/sharedStrings.xml", &mut xml_budget)
         .map(|xml| extract_xml_paragraphs(&xml, "si", "t"))
         .unwrap_or_default();
-    let sheet_names = read_zip_text(&mut archive, "xl/workbook.xml")
+    let sheet_names = read_zip_text(&mut archive, "xl/workbook.xml", &mut xml_budget)
         .map(|xml| extract_workbook_sheet_names(&xml))
         .unwrap_or_default();
 
@@ -372,7 +402,7 @@ pub fn extract_xlsx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
 
     let mut out_sections: Vec<String> = Vec::new();
     for (idx, path) in sheet_paths.into_iter().take(MAX_XLSX_SHEETS).enumerate() {
-        if let Some(xml) = read_zip_text(&mut archive, &path) {
+        if let Some(xml) = read_zip_text(&mut archive, &path, &mut xml_budget) {
             let rows = extract_xlsx_sheet_rows(&xml, &shared_strings);
             if !rows.is_empty() {
                 let heading = sheet_names
@@ -391,6 +421,7 @@ pub fn extract_xlsx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
 
 pub fn extract_pptx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut xml_budget = MAX_ARCHIVE_XML_BUDGET_BYTES;
     let mut slide_names: Vec<String> = (0..archive.len())
         .filter_map(|i| {
             let name = archive.by_index(i).ok()?.name().to_string();
@@ -410,7 +441,7 @@ pub fn extract_pptx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
 
     let mut slides = Vec::new();
     for name in slide_names.into_iter().take(MAX_PPTX_SLIDES) {
-        if let Some(xml) = read_zip_text(&mut archive, &name) {
+        if let Some(xml) = read_zip_text(&mut archive, &name, &mut xml_budget) {
             let paras = extract_xml_paragraphs(&xml, "p", "t");
             if !paras.is_empty() {
                 slides.push(paras.join("\n"));
@@ -418,7 +449,7 @@ pub fn extract_pptx_bytes(bytes: &[u8]) -> Result<String, ExtractError> {
         }
     }
     for name in notes_names.into_iter().take(MAX_PPTX_SLIDES) {
-        if let Some(xml) = read_zip_text(&mut archive, &name) {
+        if let Some(xml) = read_zip_text(&mut archive, &name, &mut xml_budget) {
             let paras = extract_xml_paragraphs(&xml, "p", "t");
             if !paras.is_empty() {
                 slides.push(paras.join("\n"));
@@ -455,9 +486,15 @@ fn extract_zip_embedded_images(
 
     let mut out = Vec::new();
     for name in media_names.into_iter().take(max_images) {
-        if let Ok(mut entry) = archive.by_name(&name) {
+        if let Ok(entry) = archive.by_name(&name) {
             let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            if entry
+                .take(MAX_EMBEDDED_IMAGE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && (buf.len() as u64) <= MAX_EMBEDDED_IMAGE_BYTES
+            {
                 out.push(buf);
             }
         }
@@ -505,8 +542,9 @@ pub fn extract_docx_embedded_images(bytes: &[u8], max_images: usize) -> Vec<Vec<
             }
         }
     }
+    let mut rel_budget = MAX_ARCHIVE_XML_BUDGET_BYTES;
     for name in rel_names {
-        if let Some(xml) = read_zip_text(&mut archive, &name) {
+        if let Some(xml) = read_zip_text(&mut archive, &name, &mut rel_budget) {
             let targets = extract_rels_media_targets(&xml);
             if name == "word/_rels/document.xml.rels" {
                 doc_media.extend(targets);
@@ -541,9 +579,15 @@ pub fn extract_docx_embedded_images(bytes: &[u8], max_images: usize) -> Vec<Vec<
 
     let mut out = Vec::new();
     for name in media_names.into_iter().take(max_images) {
-        if let Ok(mut entry) = archive.by_name(&name) {
+        if let Ok(entry) = archive.by_name(&name) {
             let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            if entry
+                .take(MAX_EMBEDDED_IMAGE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && (buf.len() as u64) <= MAX_EMBEDDED_IMAGE_BYTES
+            {
                 out.push(buf);
             }
         }

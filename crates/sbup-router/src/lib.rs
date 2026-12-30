@@ -161,7 +161,18 @@ impl HybridDocumentRouter {
             }
         }
 
-        let (ok_text, _) = has_sufficient_text(text, self.config.min_alpha_chars);
+        let ext_low = Path::new(old_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let effective_min_alpha = if matches!(ext_low.as_str(), "txt" | "md" | "csv" | "eml") {
+            self.config.min_alpha_chars.min(16)
+        } else {
+            self.config.min_alpha_chars
+        };
+
+        let (ok_text, _) = has_sufficient_text(text, effective_min_alpha);
         if !ok_text {
             let plan = build_route_plan(RoutePlanInput {
                 old_path,
@@ -174,7 +185,7 @@ impl HybridDocumentRouter {
                 confidence: 0.0,
                 route_source: RouteSource::ReviewFallback,
                 confidence_threshold: self.config.confidence_threshold,
-                min_alpha_chars: self.config.min_alpha_chars,
+                min_alpha_chars: effective_min_alpha,
                 max_year: self.config.max_year,
                 keep_original_names: self.config.keep_original_names,
                 allow_empty_text: false,
@@ -201,7 +212,7 @@ impl HybridDocumentRouter {
                     confidence: p_pred.confidence,
                     route_source: RouteSource::PersonalTrainer,
                     confidence_threshold: self.config.confidence_threshold,
-                    min_alpha_chars: self.config.min_alpha_chars,
+                    min_alpha_chars: effective_min_alpha,
                     max_year: self.config.max_year,
                     keep_original_names: self.config.keep_original_names,
                     allow_empty_text: false,
@@ -241,7 +252,7 @@ impl HybridDocumentRouter {
             confidence: base_conf,
             route_source: source,
             confidence_threshold: self.config.confidence_threshold,
-            min_alpha_chars: self.config.min_alpha_chars,
+            min_alpha_chars: effective_min_alpha,
             max_year: self.config.max_year,
             keep_original_names: self.config.keep_original_names,
             allow_empty_text: false,

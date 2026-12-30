@@ -53,7 +53,7 @@ const RESERVED_WIN_NAMES: &[&str] = &[
 
 const INVALID_WIN_CHARS: &[char] = &['<', '>', '"', '|', '?', '*'];
 
-const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+pub const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "msi", "msp", "scr", "lnk", "com",
     "dll", "hta", "reg", "wsf", "wsh", "pif", "cpl", "jar",
 ];
@@ -469,7 +469,8 @@ pub fn compute_file_hashes(path: &Path) -> Result<FileHashes, NtfsGuardError> {
 }
 
 pub const FAST_FINGERPRINT_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
-const FAST_FINGERPRINT_WINDOW_BYTES: usize = 64 * 1024;
+const FAST_FINGERPRINT_WINDOW_BYTES: usize = 32 * 1024;
+const FAST_FINGERPRINT_WINDOWS: usize = 8;
 
 pub fn compute_journal_fingerprint(path: &Path) -> Result<FileHashes, NtfsGuardError> {
     let meta = fs::metadata(path)?;
@@ -481,7 +482,7 @@ pub fn compute_journal_fingerprint(path: &Path) -> Result<FileHashes, NtfsGuardE
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     let mut b3 = blake3::Hasher::new();
-    let header = b"SBUP_SEEK_FP_V1\0";
+    let header = b"SBUP_SEEK_FP_V2\0";
     sha.update(header);
     b3.update(header);
     let len_bytes = len.to_le_bytes();
@@ -489,9 +490,14 @@ pub fn compute_journal_fingerprint(path: &Path) -> Result<FileHashes, NtfsGuardE
     b3.update(&len_bytes);
 
     let win = FAST_FINGERPRINT_WINDOW_BYTES as u64;
-    let offsets = [0u64, (len / 2).saturating_sub(win / 2), len.saturating_sub(win)];
+    let max_off = len.saturating_sub(win);
     let mut buf = vec![0u8; FAST_FINGERPRINT_WINDOW_BYTES];
-    for off in offsets {
+    for idx in 0..FAST_FINGERPRINT_WINDOWS {
+        let off = if idx + 1 == FAST_FINGERPRINT_WINDOWS {
+            max_off
+        } else {
+            (max_off.saturating_mul(idx as u64)) / ((FAST_FINGERPRINT_WINDOWS - 1) as u64)
+        };
         file.seek(SeekFrom::Start(off))?;
         let to_read = (len.saturating_sub(off)).min(win) as usize;
         let mut read_so_far = 0usize;

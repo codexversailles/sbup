@@ -180,4 +180,10 @@ CREATE TABLE IF NOT EXISTS undo_journal (
     rolled_back_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS tx_created_dirs (
+    tx_id TEXT NOT NULL,
+    dir_rel_path TEXT NOT NULL,
+    PRIMARY KEY (tx_id, dir_rel_path)
+);
+
 CREATE INDEX IF NOT EXISTS idx_undo_tx ON undo_journal(tx_id, seq_no);
