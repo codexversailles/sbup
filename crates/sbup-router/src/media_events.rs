@@ -26,7 +26,7 @@ impl Default for MediaSortOptions {
             split_raw: false,
             by_camera: false,
             preserve_named_albums: true,
-            max_year: 2026,
+            max_year: crate::current_utc_year(),
         }
     }
 }
@@ -283,7 +283,10 @@ pub fn route_media_batch(
             }
         }
 
-        let iso_opt = anc.iso_date.clone();
+        let iso_opt = anc
+            .iso_date
+            .clone()
+            .filter(|d| sbup_contracts::is_valid_iso_date(d, opts.max_year));
         let conf = match anc.date_source.as_str() {
             "exif" | "video_track" => 0.98,
             "filename" => 0.93,
