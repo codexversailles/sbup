@@ -137,6 +137,10 @@ TRAIN_STEMS: tuple[str, ...] = (
     "press_release",
     "newsletter_issue",
     "club_bylaws",
+    "café résumé (1)",
+    "meeting notes (2)",
+    "quarterly report (final)",
+    "naïve draft (copy)",
 )
 
 TEST_STEMS: tuple[str, ...] = (
@@ -306,8 +310,6 @@ OUT_OF_SCOPE_COMMANDS: tuple[str, ...] = (
     "how do I cook adobo",
     "write python code for fibonacci",
     "translate hello to french",
-    "hello how are you",
-    "kumusta ka unsay balita",
     "isulat ko ug balak",
     "gumawa ka ng tula tungkol sa dagat",
     "ano ang ulam mamaya",
@@ -319,6 +321,221 @@ OUT_OF_SCOPE_COMMANDS: tuple[str, ...] = (
     "play some jazz music",
     "give me stock market advice",
 )
+
+CHAT_INTENT_COMMANDS: dict[str, dict[str, tuple[str, ...]]] = {
+    "greeting": {
+        "en": (
+            "hi",
+            "hello",
+            "hey",
+            "hey there",
+            "hi sbup",
+            "hello sbup",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "how are you",
+            "yo",
+            "sup",
+            "greetings",
+            "hi there",
+            "hello how are you",
+        ),
+        "ceb": (
+            "kumusta",
+            "kumusta ka",
+            "kumusta ka unsay balita",
+            "maayong buntag",
+            "maayong hapon",
+            "maayong gabii",
+            "oy kumusta",
+            "hi bai",
+            "hello sbup kumusta",
+        ),
+        "tl": (
+            "kamusta",
+            "kamusta ka",
+            "magandang umaga",
+            "magandang hapon",
+            "magandang gabi",
+            "uy kamusta",
+            "hello po",
+            "hi po",
+        ),
+        "mix": (
+            "hi po sbup",
+            "hello there po",
+            "hey kumusta",
+            "good morning po",
+            "yo sbup",
+            "kamusta sbup",
+        ),
+    },
+    "capabilities": {
+        "en": (
+            "what can you do",
+            "who are you",
+            "what are you",
+            "help",
+            "help me",
+            "how do i use this",
+            "how does sbup work",
+            "show me commands",
+            "what commands do you support",
+            "give me examples",
+            "what features do you have",
+            "can you help me organize files",
+        ),
+        "ceb": (
+            "unsa imong mabuhat",
+            "kinsa ka",
+            "tabang",
+            "unsaon paggamit niini",
+            "unsay mga command nimo",
+            "unsa ka nga app",
+        ),
+        "tl": (
+            "ano kaya mong gawin",
+            "sino ka",
+            "tulong",
+            "paano gamitin ito",
+            "ano ang mga commands mo",
+            "ano ka ba",
+        ),
+        "mix": (
+            "pa-help naman",
+            "what can you do po",
+            "help pls",
+            "how to use sbup",
+            "ano pwede gawin dito",
+            "unsa pwede buhaton diri",
+        ),
+    },
+    "thanks": {
+        "en": (
+            "thanks",
+            "thank you",
+            "thank you so much",
+            "thx",
+            "ty",
+            "appreciate it",
+            "awesome thanks",
+            "great job",
+            "nice work",
+            "thanks sbup",
+        ),
+        "ceb": (
+            "salamat",
+            "daghang salamat",
+            "salamat kaayo",
+            "salamat bai",
+            "maayo kaayo salamat",
+        ),
+        "tl": (
+            "maraming salamat",
+            "salamat po",
+            "salamat talaga",
+            "ang galing salamat",
+            "ayos salamat",
+        ),
+        "mix": (
+            "thanks po",
+            "ty sbup",
+            "thank you po",
+            "salamat pls",
+            "nice one salamat",
+        ),
+    },
+    "goodbye": {
+        "en": (
+            "bye",
+            "goodbye",
+            "see you",
+            "see you later",
+            "catch you later",
+            "good night",
+            "bye sbup",
+            "done for now",
+        ),
+        "ceb": (
+            "babye",
+            "amping",
+            "kita ta puhon",
+            "sige bye",
+            "maayong gabii bye",
+        ),
+        "tl": (
+            "paalam",
+            "ingat",
+            "hanggang sa muli",
+            "sige bye po",
+            "tapos na ako bye",
+        ),
+        "mix": (
+            "bye po",
+            "sige thanks bye",
+            "okay bye sbup",
+            "later po",
+        ),
+    },
+}
+
+LOW_CONFIDENCE_COMMANDS: dict[str, tuple[str, ...]] = {
+    "en": (
+        "asdfgh",
+        "qwer zxcv",
+        "mve fls",
+        "srch",
+        "???",
+        "hmm",
+        "idk",
+        "wait",
+        "maybe",
+        "just pdf",
+        "file",
+        "folder",
+        "move or rename maybe",
+        "sort or search idk",
+        "do something with pdf or zip maybe",
+        "that file from before",
+        "put the thing maybe in somewhere",
+        "check or move or sort",
+        "idk clean maybe archive",
+        "blah blah files",
+        "zzxxcc",
+        "not sure what to do",
+    ),
+    "ceb": (
+        "unsa gani to",
+        "kadtong file ba",
+        "ibalhin o i-rename basin",
+        "ambot unsaon ni",
+        "kana lang sa",
+        "file sa folder ba",
+        "palihug kadto",
+        "unsa to nga pdf",
+    ),
+    "tl": (
+        "yung file nga",
+        "ano nga ulit yun",
+        "ilipat o palitan ng pangalan siguro",
+        "ewan ko basta yung pdf",
+        "parang yun yata",
+        "yung nasa folder",
+        "basta ayusin o hanapin",
+        "di ko sure kung move or sort",
+    ),
+    "mix": (
+        "move or sort idk",
+        "yung pdf maybe",
+        "kadtong doc pls",
+        "pa-check or move yata",
+        "file thing lang",
+        "hmm archive maybe",
+        "wait lang ano ulit",
+        "mve or rname pls",
+    ),
+}
 
 VAGUE_COMMANDS: tuple[str, ...] = (
     "do something",
@@ -845,7 +1062,7 @@ def _gen_propose_sort(rng: random.Random, lang: str, is_test: bool) -> CommandSa
         cmd = rng.choice(
             {
                 "en": ("sort this folder", "organize my files", "auto sort everything"),
-                "ceb": ("i-sort kini nga folder", "ayusa ang mga files diri"),
+                "ceb": ("i-sort kini nga folder", "ayusa ang mga files diri", "ihapsay ang mga files diri", "ihapsay kini nga folder"),
                 "tl": ("ayusin ang mga files dito", "i-sort ang folder na ito"),
                 "mix": ("sort mo lahat ng files dito", "pa-sort ng folder pls"),
             }[lang]
@@ -941,7 +1158,7 @@ def _gen_propose_sort(rng: random.Random, lang: str, is_test: bool) -> CommandSa
             cmd = rng.choice(
                 {
                     "en": (f"sort {fld}", f"organize files in {fld}"),
-                    "ceb": (f"i-sort ang {fld}", f"ayusa ang folder nga {fld}"),
+                    "ceb": (f"i-sort ang {fld}", f"ayusa ang folder nga {fld}", f"ihapsay ang {fld}"),
                     "tl": (f"ayusin ang {fld}", f"i-sort ang folder na {fld}"),
                     "mix": (f"sort mo yung {fld}", f"pa-sort ng {fld}"),
                 }[lang]
@@ -1144,7 +1361,7 @@ def _gen_ask_user(rng: random.Random, lang: str, is_test: bool) -> CommandSample
     file_slots, folder_slots = _build_workspace(rng, is_test=is_test)
     stem_pool = TEST_STEMS if is_test else TRAIN_STEMS
     reason = rng.choice(
-        ("ambiguous_file", "missing_file", "missing_destination", "vague_request")
+        ("ambiguous_file", "missing_file", "missing_destination", "vague_request", "low_confidence", "low_confidence")
     )
     ambig: list[str] = []
 
@@ -1192,6 +1409,21 @@ def _gen_ask_user(rng: random.Random, lang: str, is_test: bool) -> CommandSample
                 "mix": (f"move mo {fname}", f"pa-move ng {fname}"),
             }[lang]
         )
+    elif reason == "low_confidence":
+        if rng.random() < 0.30 and file_slots:
+            fname = file_slots[0][1].rsplit("/", 1)[-1]
+            cmd = rng.choice(
+                (
+                    f"{fname}?",
+                    f"maybe {fname}",
+                    f"move or rename {fname}",
+                    f"open or summarize {fname}",
+                    f"unsaon ni {fname}",
+                    f"ano gagawin sa {fname}",
+                )
+            )
+        else:
+            cmd = rng.choice(LOW_CONFIDENCE_COMMANDS[lang])
     else:
         reason = "vague_request"
         cmd = rng.choice(VAGUE_COMMANDS)
@@ -1204,6 +1436,32 @@ def _gen_ask_user(rng: random.Random, lang: str, is_test: bool) -> CommandSample
         today_iso=today,
         target_json=_canon_json("ask_user", {"reason": reason}),
         tool="ask_user",
+        lang=lang,
+    )
+
+
+def _gen_chat_reply(rng: random.Random, lang: str, is_test: bool) -> CommandSample:
+    today = _pick_today(rng)
+    file_slots, folder_slots = _build_workspace(rng, is_test=is_test)
+    intent = rng.choice(("greeting", "capabilities", "thanks", "goodbye"))
+    pool = CHAT_INTENT_COMMANDS[intent][lang]
+    if rng.random() < 0.45:
+        base = rng.choice(pool[:4])
+    else:
+        base = rng.choice(pool)
+    cmd = base
+    if rng.random() < 0.20:
+        cmd = cmd + rng.choice(("!", "?", "."))
+    elif rng.random() < 0.15:
+        cmd = cmd.capitalize()
+    return CommandSample(
+        command=cmd,
+        file_slots=file_slots,
+        folder_slots=folder_slots,
+        ambiguous_slots=[],
+        today_iso=today,
+        target_json=_canon_json("chat_reply", {"intent": intent}),
+        tool="chat_reply",
         lang=lang,
     )
 
@@ -1239,18 +1497,19 @@ def generate_command_dataset(
 ) -> list[CommandSample]:
     rng = random.Random(seed)
     tool_weights: list[tuple[str, float]] = [
-        ("propose_move", 0.16),
-        ("search_files", 0.15),
+        ("propose_move", 0.14),
+        ("search_files", 0.12),
         ("find_and_move", 0.16),
-        ("propose_sort", 0.10),
-        ("ask_user", 0.11),
-        ("cannot_answer", 0.06),
-        ("propose_rename", 0.08),
-        ("tag_files", 0.06),
-        ("summarize_file", 0.03),
-        ("open_file", 0.03),
-        ("propose_undo", 0.03),
-        ("flag_dups", 0.03),
+        ("propose_sort", 0.08),
+        ("ask_user", 0.13),
+        ("chat_reply", 0.14),
+        ("cannot_answer", 0.05),
+        ("propose_rename", 0.06),
+        ("tag_files", 0.04),
+        ("summarize_file", 0.02),
+        ("open_file", 0.02),
+        ("propose_undo", 0.02),
+        ("flag_dups", 0.02),
     ]
     tools = [t for t, _ in tool_weights]
     weights = [w for _, w in tool_weights]
@@ -1281,6 +1540,8 @@ def generate_command_dataset(
             out.append(_gen_flag_dups(rng, lang, is_test))
         elif tool == "ask_user":
             out.append(_gen_ask_user(rng, lang, is_test))
+        elif tool == "chat_reply":
+            out.append(_gen_chat_reply(rng, lang, is_test))
         else:
             out.append(_gen_cannot_answer(rng, lang, is_test))
     return out
@@ -1556,6 +1817,46 @@ def build_golden_parity_cases() -> list[CommandSample]:
             today,
             _canon_json("cannot_answer", {"reason": "out_of_scope"}),
             "cannot_answer",
+            "en",
+        ),
+        CommandSample(
+            "hi",
+            base_files,
+            base_folders,
+            [],
+            today,
+            _canon_json("chat_reply", {"intent": "greeting"}),
+            "chat_reply",
+            "en",
+        ),
+        CommandSample(
+            "what can you do",
+            base_files,
+            base_folders,
+            [],
+            today,
+            _canon_json("chat_reply", {"intent": "capabilities"}),
+            "chat_reply",
+            "en",
+        ),
+        CommandSample(
+            "daghang salamat",
+            base_files,
+            base_folders,
+            [],
+            today,
+            _canon_json("chat_reply", {"intent": "thanks"}),
+            "chat_reply",
+            "ceb",
+        ),
+        CommandSample(
+            "move or rename maybe",
+            base_files,
+            base_folders,
+            [],
+            today,
+            _canon_json("ask_user", {"reason": "low_confidence"}),
+            "ask_user",
             "en",
         ),
     ]

@@ -252,6 +252,15 @@ pub enum CannotAnswerReason {
     UnsupportedOperation,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatIntent {
+    Greeting,
+    Capabilities,
+    Thanks,
+    Goodbye,
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -351,6 +360,9 @@ pub enum ActionPlanV2 {
     },
     CannotAnswer {
         reason: CannotAnswerReason,
+    },
+    ChatReply {
+        intent: ChatIntent,
     },
 }
 
@@ -521,7 +533,7 @@ impl ActionPlanV2 {
                     return Err(SchemaError::InvalidArgument("invalid undo target".to_string()));
                 }
             }
-            Self::AskUser { .. } | Self::CannotAnswer { .. } => {}
+            Self::AskUser { .. } | Self::CannotAnswer { .. } | Self::ChatReply { .. } => {}
         }
         Ok(())
     }

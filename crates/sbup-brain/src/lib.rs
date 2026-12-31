@@ -470,7 +470,12 @@ mod tests {
             "{\"tool\":\"flag_dups\",\"args\":{}}\n",
             "{\"tool\":\"flag_dups\",\"args\":{\"folder_slot\":\"D0\"}}\n",
             "{\"tool\":\"ask_user\",\"args\":{\"reason\":\"ambiguous_file\"}}\n",
+            "{\"tool\":\"ask_user\",\"args\":{\"reason\":\"low_confidence\"}}\n",
             "{\"tool\":\"cannot_answer\",\"args\":{\"reason\":\"unsupported_operation\"}}\n",
+            "{\"tool\":\"chat_reply\",\"args\":{\"intent\":\"greeting\"}}\n",
+            "{\"tool\":\"chat_reply\",\"args\":{\"intent\":\"capabilities\"}}\n",
+            "{\"tool\":\"chat_reply\",\"args\":{\"intent\":\"thanks\"}}\n",
+            "{\"tool\":\"chat_reply\",\"args\":{\"intent\":\"goodbye\"}}\n",
         ];
         for s in valid_cases {
             let mut st = fsm.initial_state();

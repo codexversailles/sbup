@@ -162,9 +162,9 @@ def _evaluate_samples(
 
 
 def _calibrate_threshold(val_items: list[dict[str, object]]) -> float:
-    best_thr = 0.45
-    best_score = -1.0
-    for step in range(25, 86, 5):
+    best_thr = 0.65
+    best_score = -1e9
+    for step in range(60, 86, 5):
         thr = step / 100.0
         good = 0
         false_act = 0
@@ -179,7 +179,7 @@ def _calibrate_threshold(val_items: list[dict[str, object]]) -> float:
                 good += 1
             elif pred.get("tool") not in ("ask_user", "cannot_answer"):
                 false_act += 1
-        score = good - 0.5 * false_act
+        score = good - 1.5 * false_act
         if score > best_score:
             best_score = score
             best_thr = thr
@@ -203,6 +203,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-count", type=int, default=600)
+    parser.add_argument("--resume-from", type=str, default=None)
     parser.add_argument(
         "--out-dir",
         type=str,
@@ -226,9 +227,13 @@ def main() -> None:
         copy_dim=args.copy_dim,
         max_seq_len=args.max_seq_len,
     )
-    model = SlotPointerDecoderV2(
-        cfg, lstrip_token_map=lstrip_map, match_bucket_map=match_map
-    )
+    if args.resume_from:
+        model = load_int8_safetensors(Path(args.resume_from), cfg, lstrip_map, match_map)
+        print(f"RESUMED_FROM={args.resume_from}", flush=True)
+    else:
+        model = SlotPointerDecoderV2(
+            cfg, lstrip_token_map=lstrip_map, match_bucket_map=match_map
+        )
     params = model.parameter_count()
     print(f"MODEL params={params} d_model={cfg.d_model} ffn={cfg.ffn_hidden} threads={args.threads}", flush=True)
 
@@ -318,7 +323,7 @@ def main() -> None:
             random.Random(args.seed + ep).shuffle(batches)
 
             model.train()
-            aux_w = 0.05 if ep == 1 else 0.0
+            aux_w = 0.05 if (ep == 1 and not args.resume_from) else 0.0
             train_loss_sum = 0.0
             for batch in batches:
                 inp, tgt, cpls, aux = _encode_batch(batch, tokenizer, cfg.max_seq_len)

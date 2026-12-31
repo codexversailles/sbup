@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use sbup_api::UiPrefs;
 use sbup_brain::CommandBrain;
-use sbup_contracts::{ActionPlanV2, CannotAnswerReason};
+use sbup_contracts::{AbstainReason, ActionPlanV2, CannotAnswerReason, ChatIntent};
 use sbup_engine::SbupEngine;
 use sbup_index::IndexLocation;
 use serde::Deserialize;
@@ -102,7 +102,7 @@ fn sprint4_brain_v2_rust_python_golden_parity_and_airgap() {
     let golden: GoldenFile =
         serde_json::from_str(&fs::read_to_string(&golden_path).expect("read golden"))
             .expect("parse golden");
-    assert_eq!(golden.cases.len(), 24);
+    assert_eq!(golden.cases.len(), 28);
 
     let mut exact_parity = 0usize;
     for (idx, gc) in golden.cases.iter().enumerate() {
@@ -144,7 +144,7 @@ fn sprint4_brain_v2_rust_python_golden_parity_and_airgap() {
         );
         exact_parity += 1;
     }
-    assert_eq!(exact_parity, 24);
+    assert_eq!(exact_parity, 28);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
@@ -345,4 +345,89 @@ fn sprint4_bug_hunt_edge_cases_and_guards() {
         .expect("apply case");
     eng.undo_transaction(&crec.tx_id).expect("undo case");
     assert!(root.join("Inbox/Draft.txt").is_file());
+}
+
+#[test]
+fn sprint4_chat_replies_low_confidence_clarify_and_bundle_slot_exclusion() {
+    let model_dir = brain_v2_model_dir();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("Files/chromium/chrome-win64/locales")).expect("locales");
+    fs::create_dir_all(root.join("Inbox")).expect("inbox");
+    fs::write(root.join("Files/chromium/chrome-win64/chrome.exe"), b"MZexe").expect("exe");
+    fs::write(root.join("Files/chromium/chrome-win64/chrome.dll"), b"MZdll").expect("dll");
+    fs::write(
+        root.join("Files/chromium/chrome-win64/locales/hi.pak"),
+        b"pak_bytes",
+    )
+    .expect("pak");
+    fs::write(root.join("Inbox/invoice_2026.txt"), "Invoice 2026").expect("inv");
+
+    let eng = SbupEngine::open(root, IndexLocation::InsideRoot, UiPrefs::default(), None)
+        .expect("open")
+        .with_brain_dir(&model_dir)
+        .expect("brain");
+    eng.refresh_index(".").expect("scan");
+
+    let slots = eng
+        .index()
+        .expect("idx")
+        .retrieve_command_candidates("hi", 5, 4)
+        .expect("slots");
+    assert!(
+        slots
+            .file_slots
+            .iter()
+            .all(|(_, p)| !p.contains("chrome-win64")),
+        "protected app bundle internals must never enter command slots: {:?}",
+        slots.file_slots
+    );
+
+    let hi_rep = eng.execute_command_preview("hi").expect("hi");
+    assert_eq!(
+        hi_rep.outcome.plan,
+        ActionPlanV2::ChatReply {
+            intent: ChatIntent::Greeting
+        }
+    );
+    assert!(hi_rep.disambiguation_files.is_empty());
+    assert!(hi_rep.note.as_deref().unwrap_or("").contains("Sbup"));
+
+    let help_rep = eng
+        .execute_command_preview("what can you do")
+        .expect("help");
+    assert_eq!(
+        help_rep.outcome.plan,
+        ActionPlanV2::ChatReply {
+            intent: ChatIntent::Capabilities
+        }
+    );
+    assert!(help_rep.disambiguation_files.is_empty());
+
+    let thanks_rep = eng
+        .execute_command_preview("daghang salamat")
+        .expect("thanks");
+    assert_eq!(
+        thanks_rep.outcome.plan,
+        ActionPlanV2::ChatReply {
+            intent: ChatIntent::Thanks
+        }
+    );
+
+    let unclear = eng
+        .execute_command_preview("move or rename maybe")
+        .expect("unclear");
+    assert!(
+        matches!(
+            unclear.outcome.plan,
+            ActionPlanV2::AskUser {
+                reason: AbstainReason::LowConfidence | AbstainReason::VagueRequest
+            }
+        ),
+        "expected clarification for unclear command, got {:?}",
+        unclear.outcome.plan
+    );
+    assert!(unclear.disambiguation_files.is_empty());
+    assert!(unclear.note.is_some());
 }

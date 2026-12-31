@@ -10,13 +10,13 @@
   "rope_theta": 10000.0,
   "tie_embeddings": true,
   "dropout": 0.05,
-  "confidence_threshold": 0.25,
+  "confidence_threshold": 0.6,
   "head_dim": 32,
   "zero_pretrained_weights": true,
   "schema_version": "2.1.0",
   "parameter_count": 2682678,
   "int8_size_mb": 2.622,
-  "train_seconds": 4667.14,
-  "train_unique_examples": 30800,
-  "best_val_loss": 0.01574
+  "train_seconds": 1045.33,
+  "train_unique_examples": 8800,
+  "best_val_loss": 0.01194
 }

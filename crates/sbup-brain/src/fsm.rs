@@ -15,6 +15,7 @@ const ALL_TOOLS: &[&str] = &[
     "flag_dups",
     "ask_user",
     "cannot_answer",
+    "chat_reply",
 ];
 
 const SORT_MODES: &[&str] = &["docs", "photos", "nondocs", "all"];
@@ -37,6 +38,7 @@ const ASK_REASONS: &[&str] = &[
     "low_confidence",
 ];
 const CANNOT_REASONS: &[&str] = &["out_of_scope", "unsupported_operation"];
+const CHAT_INTENTS: &[&str] = &["greeting", "capabilities", "thanks", "goodbye"];
 
 fn is_file_required_tool(tool: &str) -> bool {
     matches!(
@@ -79,6 +81,7 @@ impl ByteTrie {
 pub(crate) enum EnumKind {
     Ask,
     Cannot,
+    Chat,
     SortMode,
     When,
 }
@@ -275,6 +278,7 @@ pub struct BrainActionFsmV2 {
     when_trie: ByteTrie,
     ask_trie: ByteTrie,
     cannot_trie: ByteTrie,
+    chat_trie: ByteTrie,
     cache: HashMap<FsmState, Vec<u16>>,
 }
 
@@ -308,6 +312,7 @@ impl BrainActionFsmV2 {
         let when_entries: Vec<&[u8]> = WHEN_PRESETS.iter().map(|s| s.as_bytes()).collect();
         let ask_entries: Vec<&[u8]> = ASK_REASONS.iter().map(|s| s.as_bytes()).collect();
         let can_entries: Vec<&[u8]> = CANNOT_REASONS.iter().map(|s| s.as_bytes()).collect();
+        let chat_entries: Vec<&[u8]> = CHAT_INTENTS.iter().map(|s| s.as_bytes()).collect();
 
         Self {
             eos_id: tokenizer.special().eos,
@@ -321,6 +326,7 @@ impl BrainActionFsmV2 {
             when_trie: ByteTrie::new(&when_entries),
             ask_trie: ByteTrie::new(&ask_entries),
             cannot_trie: ByteTrie::new(&can_entries),
+            chat_trie: ByteTrie::new(&chat_entries),
             cache: HashMap::with_capacity(256),
         }
     }
@@ -373,6 +379,9 @@ impl BrainActionFsmV2 {
                 NextCont::CloseObj => FsmState::TrieEnum(EnumKind::Cannot, 0, NextCont::CloseObj),
                 _ => FsmState::Dead,
             };
+        }
+        if lit == b",\"args\":{\"intent\":\"" {
+            return FsmState::TrieEnum(EnumKind::Chat, 0, NextCont::CloseObj);
         }
         if lit == b",\"args\":{" {
             return match next {
@@ -459,6 +468,7 @@ impl BrainActionFsmV2 {
             "flag_dups" => FsmState::Lit(b",\"args\":{", 0, NextCont::Done),
             "ask_user" => FsmState::Lit(b",\"args\":{\"reason\":\"", 0, NextCont::Done),
             "cannot_answer" => FsmState::Lit(b",\"args\":{\"reason\":\"", 0, NextCont::CloseObj),
+            "chat_reply" => FsmState::Lit(b",\"args\":{\"intent\":\"", 0, NextCont::CloseObj),
             _ => FsmState::Dead,
         }
     }
@@ -529,6 +539,7 @@ impl BrainActionFsmV2 {
                 let trie = match kind {
                     EnumKind::Ask => &self.ask_trie,
                     EnumKind::Cannot => &self.cannot_trie,
+                    EnumKind::Chat => &self.chat_trie,
                     EnumKind::SortMode => &self.sort_mode_trie,
                     EnumKind::When => &self.when_trie,
                 };

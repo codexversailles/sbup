@@ -9,9 +9,9 @@ pub use schemas::{
     ALLOWED_DESIGN_3D_EXTENSIONS, ALLOWED_DOCUMENT_EXTENSIONS, ALLOWED_FONT_EXTENSIONS,
     ALLOWED_INSTALLER_EXTENSIONS, ALLOWED_PHOTO_RAW_EXTENSIONS, ALLOWED_SIDECAR_EXTENSIONS,
     ALLOWED_VIDEO_EXTENSIONS, AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason,
-    DedupRules, DryRunManifestV2, ManifestKind, ManifestStatus, OperationKind, PlannedOperationV2,
-    RoutePlanV2, RouteSource, RrfConfig, SchemaError, is_hex64, is_non_exec_sortable_extension,
-    is_valid_file_slot, is_valid_folder_slot, is_valid_iso_date,
+    ChatIntent, DedupRules, DryRunManifestV2, ManifestKind, ManifestStatus, OperationKind,
+    PlannedOperationV2, RoutePlanV2, RouteSource, RrfConfig, SchemaError, is_hex64,
+    is_non_exec_sortable_extension, is_valid_file_slot, is_valid_folder_slot, is_valid_iso_date,
 };
 
 pub const EMBEDDED_SCHEMA_SQL: &str = include_str!("../../../contracts/undo_journal_schema.v2.sql");

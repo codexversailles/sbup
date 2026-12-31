@@ -26,6 +26,7 @@ ALL_TOOLS: tuple[str, ...] = (
     "flag_dups",
     "ask_user",
     "cannot_answer",
+    "chat_reply",
 )
 
 FILE_REQUIRED_TOOLS: frozenset[str] = frozenset(
@@ -52,6 +53,7 @@ ASK_REASONS: tuple[str, ...] = (
     "low_confidence",
 )
 CANNOT_REASONS: tuple[str, ...] = ("out_of_scope", "unsupported_operation")
+CHAT_INTENTS: tuple[str, ...] = ("greeting", "capabilities", "thanks", "goodbye")
 
 _ALNUM = frozenset(
     list(range(0x30, 0x3A)) + list(range(0x41, 0x5B)) + list(range(0x61, 0x7B))
@@ -238,6 +240,7 @@ class BrainActionFsmV2:
         self._when_trie = _ByteTrie([w.encode("ascii") for w in WHEN_PRESETS])
         self._ask_trie = _ByteTrie([r.encode("ascii") for r in ASK_REASONS])
         self._cannot_trie = _ByteTrie([r.encode("ascii") for r in CANNOT_REASONS])
+        self._chat_trie = _ByteTrie([c.encode("ascii") for c in CHAT_INTENTS])
         self._mask_cache: dict[State, tuple[list[int], dict[int, State]]] = {}
 
     def initial_state(self) -> State:
@@ -326,6 +329,13 @@ class BrainActionFsmV2:
                 0,
                 ("TRIE_ENUM", "cannot", 0, ("LIT", b"}}\n", 0, DONE)),
             )
+        if tool == "chat_reply":
+            return (
+                "LIT",
+                b',"args":{"intent":"',
+                0,
+                ("TRIE_ENUM", "chat", 0, ("LIT", b"}}\n", 0, DONE)),
+            )
         return DEAD
 
     def _step_byte(self, state: State, b: int) -> State:
@@ -382,6 +392,8 @@ class BrainActionFsmV2:
                 if which == "ask"
                 else self._cannot_trie
                 if which == "cannot"
+                else self._chat_trie
+                if which == "chat"
                 else self._when_trie
                 if which == "when"
                 else self._sort_mode_trie
