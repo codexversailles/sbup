@@ -28,7 +28,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
-            turbo_ntfs_enabled: false,
+            turbo_ntfs_enabled: true,
             ocr_enabled: true,
             max_worker_threads: 4,
             max_ram_mb: 600,
@@ -139,10 +139,49 @@ pub struct WorkspaceStatusView {
     pub db_size_bytes: u64,
     pub has_brain: bool,
     pub has_base_router: bool,
+    #[serde(default)]
+    pub embedder_mode: String,
     pub personal_folder_count: usize,
     pub turbo_helper_available: bool,
     pub use_app_data_db: bool,
     pub prefs: UiPrefs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderChildDirView {
+    pub rel_path: String,
+    pub name: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub is_excluded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannedFileItemView {
+    pub rel_path: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub is_text_indexed: bool,
+    pub ocr_applied: bool,
+    pub is_excluded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePreviewView {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub preview_kind: String,
+    pub content: String,
+    pub image_data_url: Option<String>,
+    pub summary_sentences: Vec<String>,
+    pub truncated: bool,
+    pub total_chars: usize,
+    pub ocr_applied: bool,
+    pub is_text_indexed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,8 +192,20 @@ pub enum EngineCommand {
         use_turbo_ntfs: bool,
     },
     GetWorkspaceStatus,
+    FastScanRoot { root: String, use_turbo_ntfs: bool },
     ScanRoot { root: String, use_turbo_ntfs: bool },
     GetDriveMap { subpath: String, use_turbo_ntfs: bool },
+    ListScannedFiles {
+        subpath: String,
+        filter: Option<String>,
+        offset: usize,
+        limit: usize,
+    },
+    ListFolderChildren {
+        parent_rel_path: String,
+        include_excluded: bool,
+    },
+    PreviewFile { rel_path: String, max_chars: usize },
     Search(SearchQuery),
     ParseCommand { text: String },
     ExecuteCommandPreview { text: String },
@@ -238,6 +289,18 @@ pub enum EngineEvent {
         manifest: Option<DryRunManifestV2>,
     },
     FileSummary { rel_path: String, sentences: Vec<String> },
+    ScannedFilesList {
+        subpath: String,
+        total_count: usize,
+        files: Vec<ScannedFileItemView>,
+    },
+    FolderChildrenReady {
+        parent_rel_path: String,
+        folders: Vec<FolderChildDirView>,
+        files: Vec<ScannedFileItemView>,
+        total_files_in_dir: usize,
+    },
+    FilePreviewReady(FilePreviewView),
     ManifestApplied { tx_id: String, op_count: usize, elapsed_ms: f64 },
     TransactionUndone { tx_id: String, restored_count: usize, elapsed_ms: f64 },
     PersonalTrainerReady { folder_count: usize, file_count: usize, elapsed_ms: f64 },
@@ -271,9 +334,9 @@ mod tests {
     use super::UiPrefs;
 
     #[test]
-    fn default_prefs_start_in_no_admin_mode() {
+    fn default_prefs_start_in_turbo_ntfs_mode() {
         let prefs = UiPrefs::default();
-        assert!(!prefs.turbo_ntfs_enabled);
+        assert!(prefs.turbo_ntfs_enabled);
         assert!(prefs.ocr_enabled);
         assert_eq!(prefs.max_worker_threads, 4);
         assert_eq!(prefs.max_ram_mb, 600);

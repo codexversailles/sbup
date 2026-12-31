@@ -1,23 +1,26 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sbup_api::{
-    DedupClusterView, DriveFolderView, EngineCommand, EngineEvent, JournalTxView, SearchHitView,
-    SearchQuery, SortModeDto, SortRowView, UiPrefs, WorkspaceStatusView,
+    DedupClusterView, DriveFolderView, EngineCommand, EngineEvent, FilePreviewView,
+    FolderChildDirView, JournalTxView, ScannedFileItemView, SearchHitView, SearchQuery,
+    SortModeDto, SortRowView, UiPrefs, WorkspaceStatusView,
 };
 use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
-    AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason, DryRunManifestV2, ManifestKind,
-    OperationKind, PlannedOperationV2, RoutePlanV2, RouteSource, is_valid_file_slot,
+    AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason, ChatIntent, DryRunManifestV2,
+    ManifestKind, OperationKind, PlannedOperationV2, RoutePlanV2, RouteSource, is_valid_file_slot,
     is_valid_folder_slot,
 };
 use sbup_extract::{
     ExtractError, extract_document, is_media_lane_candidate_ext, is_ocr_image_extension,
-    is_photo_or_raw_ext, normalize_ext,
+    is_photo_or_raw_ext, normalize_ext, summarize_text,
 };
 use sbup_index::{
     CandidateSlots, DedupReport, DriveMapSummary, IndexError, IndexLocation, IndexStore,
@@ -29,10 +32,10 @@ use sbup_journal::{
     UndoReceipt, generate_id,
 };
 use sbup_ntfs::{
-    BLOCKED_OPEN_EXTENSIONS, INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions,
-    canonicalize_root, detect_protected_bundles, find_enclosing_bundle, safe_resolve_under_root,
-    sanitize_filename_slug, validate_open_file_target, validate_relative_path,
-    validate_ui_open_target,
+    BLOCKED_OPEN_EXTENSIONS, INTERNAL_QUARANTINE_DIR, MftUsnScanner, NtfsGuardError,
+    ResolveOptions, canonicalize_root, detect_protected_bundles, find_enclosing_bundle,
+    safe_resolve_under_root, sanitize_filename_slug, validate_open_file_target,
+    validate_relative_path, validate_ui_open_target,
 };
 use sbup_router::{
     BaseModernRouter, HybridDocumentRouter, HybridRouterConfig, MediaSortOptions,
@@ -180,6 +183,76 @@ pub struct CommandPreviewReport {
     pub disambiguation_folders: Vec<String>,
 }
 
+pub fn ping_ntfs_helper() -> bool {
+    MftUsnScanner::default().ping_helper().is_ok()
+}
+
+pub fn discover_ntfs_helper_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("sbup-mft-helper.exe"));
+            candidates.push(dir.join("dist/sbup-portable-win64/sbup-mft-helper.exe"));
+            candidates.push(dir.join("../../dist/sbup-portable-win64/sbup-mft-helper.exe"));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("sbup-mft-helper.exe"));
+        candidates.push(cwd.join("target/release/sbup-mft-helper.exe"));
+        candidates.push(cwd.join("dist/sbup-portable-win64/sbup-mft-helper.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn launch_ntfs_helper_elevated() -> Result<String, String> {
+    if ping_ntfs_helper() {
+        return Ok("running".to_string());
+    }
+    let helper = discover_ntfs_helper_exe()
+        .ok_or_else(|| "sbup-mft-helper.exe not found next to sbup.exe".to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::thread;
+        use std::time::Duration;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        use windows::core::{PCWSTR, w};
+
+        let raw = helper.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let wide: Vec<u16> = std::ffi::OsStr::new(clean)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                None,
+                w!("runas"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_HIDE,
+            )
+        };
+        if (rc.0 as isize) <= 32 {
+            return Ok("fallback".to_string());
+        }
+        for _ in 0..20 {
+            if ping_ntfs_helper() {
+                return Ok("started".to_string());
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        Ok("fallback".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = helper;
+        Ok("fallback".to_string())
+    }
+}
+
 pub fn default_app_data_db_path(root: impl AsRef<Path>) -> Result<PathBuf, EngineError> {
     let canon = canonicalize_root(root)?;
     let key = blake3::hash(canon.to_string_lossy().to_lowercase().as_bytes()).to_hex();
@@ -192,27 +265,52 @@ pub fn default_app_data_db_path(root: impl AsRef<Path>) -> Result<PathBuf, Engin
         .join(format!("{}.db", &key[..16])))
 }
 
+fn is_arctic_embed_dir(p: &Path) -> bool {
+    p.join("arctic_embed_config.json").is_file()
+        && p.join("arctic_embed_xs_int8.safetensors").is_file()
+        && p.join("vocab.txt").is_file()
+}
+
 pub fn discover_default_svd_dir() -> Option<PathBuf> {
-    if let Ok(env_dir) = env::var("SBUP_SVD_DIR") {
+    if let Ok(env_dir) = env::var("SBUP_EMBED_DIR") {
         let p = PathBuf::from(env_dir);
-        if p.join("svd_vocab.json").is_file() && p.join("svd_projector.safetensors").is_file() {
+        if is_arctic_embed_dir(&p) {
             return Some(p);
         }
     }
-    let mut candidates = Vec::new();
+    if let Ok(env_dir) = env::var("SBUP_SVD_DIR") {
+        let p = PathBuf::from(env_dir);
+        if is_arctic_embed_dir(&p)
+            || (p.join("svd_vocab.json").is_file() && p.join("svd_projector.safetensors").is_file())
+        {
+            return Some(p);
+        }
+    }
+    let mut arctic_candidates = Vec::new();
+    let mut svd_candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("models/svd_128d"));
-            candidates.push(dir.join("../../models/svd_128d"));
+            arctic_candidates.push(dir.join("models/arctic_embed_xs"));
+            arctic_candidates.push(dir.join("../../models/arctic_embed_xs"));
+            svd_candidates.push(dir.join("models/svd_128d"));
+            svd_candidates.push(dir.join("../../models/svd_128d"));
         }
     }
     if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("models/svd_128d"));
+        arctic_candidates.push(cwd.join("models/arctic_embed_xs"));
+        svd_candidates.push(cwd.join("models/svd_128d"));
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../models/svd_128d"));
-    candidates.push(manifest_dir.join("../../../scratch-hybrid-file-search/artifacts/svd_128d"));
-    for cand in candidates {
+    arctic_candidates.push(manifest_dir.join("../../models/arctic_embed_xs"));
+    svd_candidates.push(manifest_dir.join("../../models/svd_128d"));
+    svd_candidates.push(manifest_dir.join("../../../scratch-hybrid-file-search/artifacts/svd_128d"));
+
+    for cand in arctic_candidates {
+        if is_arctic_embed_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    for cand in svd_candidates {
         if cand.join("svd_vocab.json").is_file() && cand.join("svd_projector.safetensors").is_file()
         {
             return Some(cand);
@@ -662,6 +760,111 @@ fn extract_normalized_tag_from_command(command: &str) -> Option<String> {
     None
 }
 
+fn format_chat_reply_note(intent: ChatIntent, indexed_files: usize) -> String {
+    match intent {
+        ChatIntent::Greeting => {
+            if indexed_files > 0 {
+                format!(
+                    "Hey! I am Sbup, your offline file assistant. I have {indexed_files} file(s) ready in this folder. Tell me what to search, move, rename, sort, or check for duplicates."
+                )
+            } else {
+                "Hey! I am Sbup, your offline file assistant. Choose a folder on the left, then give me a command in English, Bisaya, or Tagalog.".to_string()
+            }
+        }
+        ChatIntent::Capabilities => {
+            "I run 100% offline with visual previews and 1-click undo (no delete path). Try: find invoices from last week, move report.pdf to Archive, find receipts and move to Finance, sort my photos by event, rename draft.docx to final_report, check for duplicates, or undo last move.".to_string()
+        }
+        ChatIntent::Thanks => {
+            "You are welcome! Let me know whenever you want to search, organize, or undo a change.".to_string()
+        }
+        ChatIntent::Goodbye => {
+            "See you later! Your files and undo history stay safely offline on this computer.".to_string()
+        }
+    }
+}
+
+fn format_ask_user_note(reason: AbstainReason, command: &str, confidence: f32) -> String {
+    match reason {
+        AbstainReason::LowConfidence => format!(
+            "I am not fully sure what you meant by \"{}\" ({:.0}% confidence). Could you clarify the action (search, move, rename, sort, tag, open, summarize, duplicates, or undo) and which file or folder you want?",
+            command.trim(),
+            confidence * 100.0
+        ),
+        AbstainReason::VagueRequest => {
+            "Could you be a bit more specific? Tell me the action and which file or folder you want to work on.".to_string()
+        }
+        AbstainReason::AmbiguousFile => {
+            "More than one file matches that name. Pick the exact file below so nothing moves by mistake.".to_string()
+        }
+        AbstainReason::MissingFile => {
+            "I could not find that file in the current workspace. Double check the filename or try searching for it first.".to_string()
+        }
+        AbstainReason::MissingDestination => {
+            "Which folder should I move that file into? Pick an existing folder below or type a new folder name.".to_string()
+        }
+    }
+}
+
+fn format_cannot_answer_note(reason: CannotAnswerReason) -> String {
+    match reason {
+        CannotAnswerReason::UnsupportedOperation => {
+            "That action is disabled for safety. Sbup never deletes files or runs executables.".to_string()
+        }
+        CannotAnswerReason::OutOfScope => {
+            "I only handle local file tasks like search, move, sort, rename, tag, summarize, duplicates, and undo.".to_string()
+        }
+    }
+}
+
+fn build_disambiguation_lists(
+    plan: &ActionPlanV2,
+    slots: &CandidateSlots,
+) -> (Vec<String>, Vec<String>) {
+    match plan {
+        ActionPlanV2::AskUser {
+            reason: AbstainReason::AmbiguousFile,
+        } => {
+            let files: Vec<String> = if !slots.ambiguous_slots.is_empty() {
+                slots
+                    .file_slots
+                    .iter()
+                    .filter(|(id, _)| slots.ambiguous_slots.iter().any(|a| a == id))
+                    .map(|(_, p)| p.clone())
+                    .collect()
+            } else {
+                slots.file_slots.iter().map(|(_, p)| p.clone()).collect()
+            };
+            (files, Vec::new())
+        }
+        ActionPlanV2::AskUser {
+            reason: AbstainReason::MissingDestination,
+        } => (
+            Vec::new(),
+            slots.folder_slots.iter().map(|(_, d)| d.clone()).collect(),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+fn detect_basic_chat_intent(lower: &str) -> Option<ChatIntent> {
+    let cleaned = lower
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .trim();
+    match cleaned {
+        "hi" | "hello" | "hey" | "yo" | "sup" | "kumusta" | "kamusta" | "good morning"
+        | "good afternoon" | "good evening" | "hi sbup" | "hello sbup" | "hey sbup"
+        | "maayong buntag" | "maayong hapon" | "maayong gabii" | "how are you" => {
+            Some(ChatIntent::Greeting)
+        }
+        "help" | "tabang" | "tulong" | "what can you do" | "who are you" | "what are you"
+        | "unsa imong mabuhat" | "ano kaya mong gawin" => Some(ChatIntent::Capabilities),
+        "thanks" | "thank you" | "ty" | "thx" | "salamat" | "daghang salamat"
+        | "maraming salamat" | "salamat po" => Some(ChatIntent::Thanks),
+        "bye" | "goodbye" | "see you" | "paalam" | "babye" | "amping" => Some(ChatIntent::Goodbye),
+        _ => None,
+    }
+}
+
 pub fn is_destructive_command(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("rm -rf") || lower.contains("del /f") || lower.contains("rmdir /s") {
@@ -700,7 +903,108 @@ fn has_unsafe_rename_target_syntax(command: &str) -> bool {
     })
 }
 
-pub fn build_airgapped_slot_prompt(command: &str, slots: &CandidateSlots) -> String {
+pub fn is_plain_text_preview_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "log"
+            | "eml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "py"
+            | "rs"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "sql"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "gitignore"
+            | "dockerfile"
+    )
+}
+
+fn image_mime_for_preview_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn read_bounded_text_preview(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let probe = &buf[..buf.len().min(2048)];
+    if probe.contains(&0) {
+        return None;
+    }
+    let decoded = String::from_utf8_lossy(&buf).into_owned();
+    if decoded.trim().is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+fn build_airgapped_slot_prompt(command: &str, slots: &CandidateSlots) -> String {
     let clean_cmd = command.split_whitespace().collect::<Vec<_>>().join(" ");
     let files_part = slots
         .file_slots
@@ -951,6 +1255,140 @@ impl SbupEngine {
     pub fn validate_open_file(&self, rel_path: &str) -> Result<(String, PathBuf), EngineError> {
         let store = self.index()?;
         Ok(validate_open_file_target(store.root(), rel_path)?)
+    }
+
+    pub fn list_scanned_files(
+        &self,
+        subpath: &str,
+        filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<ScannedFileItemView>), EngineError> {
+        Ok(self
+            .index()?
+            .list_scanned_files(subpath, filter, offset, limit)?)
+    }
+
+    pub fn list_folder_children(
+        &self,
+        parent_rel_path: &str,
+        include_excluded: bool,
+    ) -> Result<(Vec<FolderChildDirView>, Vec<ScannedFileItemView>, usize), EngineError> {
+        Ok(self
+            .index()?
+            .list_folder_children(parent_rel_path, include_excluded)?)
+    }
+
+    pub fn preview_file(
+        &self,
+        rel_path: &str,
+        max_chars: usize,
+    ) -> Result<FilePreviewView, EngineError> {
+        let store = self.index()?;
+        let (norm_rel, abs_path) =
+            safe_resolve_under_root(store.root(), rel_path, ResolveOptions::default())?;
+        let meta = std::fs::metadata(&abs_path)
+            .map_err(|e| EngineError::Index(IndexError::Io(e)))?;
+        if !meta.is_file() {
+            return Err(EngineError::InvalidArgument(format!(
+                "preview target is not a file: {norm_rel}"
+            )));
+        }
+        let inv_meta = store.get_file_inventory_meta(&norm_rel)?;
+        let size_bytes = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or_else(|| inv_meta.map(|m| m.1).unwrap_or(0));
+        let is_text_indexed = inv_meta.map(|m| m.2).unwrap_or(false);
+        let ocr_applied = inv_meta.map(|m| m.3).unwrap_or(false);
+        let ext = abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let image_data_url = image_mime_for_preview_ext(&ext).and_then(|mime| {
+            if size_bytes == 0 || size_bytes > 4 * 1024 * 1024 {
+                return None;
+            }
+            let bytes = std::fs::read(&abs_path).ok()?;
+            Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+        });
+
+        let mut full_text = store
+            .get_indexed_document(&norm_rel)?
+            .map(|d| d.text)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_default();
+
+        if full_text.is_empty() {
+            if let Ok(doc) = extract_document(&abs_path, &norm_rel) {
+                if !doc.cleaned_text.trim().is_empty() {
+                    full_text = doc.cleaned_text;
+                }
+            }
+        }
+        if full_text.is_empty() && is_plain_text_preview_ext(&ext) {
+            if let Some(raw_txt) = read_bounded_text_preview(&abs_path, 96 * 1024) {
+                full_text = raw_txt;
+            }
+        }
+
+        let title_hint = abs_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&norm_rel);
+        let summary_sentences = if full_text.trim().len() >= 80 {
+            summarize_text(title_hint, &full_text, 4)
+        } else {
+            Vec::new()
+        };
+
+        let preview_kind = if image_data_url.is_some() {
+            "image"
+        } else if ocr_applied && !full_text.is_empty() {
+            "ocr"
+        } else if !full_text.is_empty()
+            && matches!(ext.as_str(), "pdf" | "docx" | "xlsx" | "pptx" | "eml")
+        {
+            "document"
+        } else if !full_text.is_empty() {
+            "text"
+        } else {
+            "binary"
+        }
+        .to_string();
+
+        let cap = max_chars.clamp(1024, 100_000);
+        let total_chars = full_text.chars().count();
+        let (content, truncated) = if total_chars > cap {
+            let cut: String = full_text.chars().take(cap).collect();
+            (cut, true)
+        } else {
+            (full_text, false)
+        };
+
+        let raw_abs = abs_path.to_string_lossy();
+        let display_abs = raw_abs.strip_prefix(r"\\?\").unwrap_or(&raw_abs).to_string();
+
+        Ok(FilePreviewView {
+            rel_path: norm_rel,
+            abs_path: display_abs,
+            ext,
+            size_bytes,
+            mtime_ns,
+            preview_kind,
+            content,
+            image_data_url,
+            summary_sentences,
+            truncated,
+            total_chars,
+            ocr_applied,
+            is_text_indexed,
+        })
     }
 
     pub fn propose_move_plan(
@@ -1294,7 +1732,18 @@ impl SbupEngine {
             )
         } else {
             let rule_out = self.propose_command_plan_rules(command, &slots, fallback_prompt)?;
-            let is_ask = matches!(rule_out.plan, ActionPlanV2::AskUser { .. });
+            let note = match &rule_out.plan {
+                ActionPlanV2::ChatReply { intent } => {
+                    Some(format_chat_reply_note(*intent, slots.all_file_count))
+                }
+                ActionPlanV2::AskUser { reason } => {
+                    Some(format_ask_user_note(*reason, command, rule_out.confidence))
+                }
+                ActionPlanV2::CannotAnswer { reason } => Some(format_cannot_answer_note(*reason)),
+                _ => None,
+            };
+            let (disambiguation_files, disambiguation_folders) =
+                build_disambiguation_lists(&rule_out.plan, &slots);
             return Ok(CommandPreviewReport {
                 outcome: rule_out,
                 backend: "rule_fallback".to_string(),
@@ -1304,17 +1753,9 @@ impl SbupEngine {
                 sort_outcome: None,
                 dedup_clusters: None,
                 undo_tx_id: None,
-                note: None,
-                disambiguation_files: if is_ask {
-                    slots.file_slots.iter().map(|(_, p)| p.clone()).collect()
-                } else {
-                    Vec::new()
-                },
-                disambiguation_folders: if is_ask {
-                    slots.folder_slots.iter().map(|(_, d)| d.clone()).collect()
-                } else {
-                    Vec::new()
-                },
+                note,
+                disambiguation_files,
+                disambiguation_folders,
             });
         };
 
@@ -1351,6 +1792,21 @@ impl SbupEngine {
                     new_stem,
                 };
             }
+        }
+
+        if slots.all_file_count == 0
+            && matches!(
+                plan,
+                ActionPlanV2::AskUser {
+                    reason: AbstainReason::LowConfidence | AbstainReason::VagueRequest
+                }
+            )
+            && extract_explicit_filename_mention(command, &slots).is_some()
+        {
+            plan = ActionPlanV2::AskUser {
+                reason: AbstainReason::MissingFile,
+            };
+            note = Some("No files indexed in this workspace yet.".to_string());
         }
 
         match plan.clone() {
@@ -1673,18 +2129,29 @@ impl SbupEngine {
                     }
                 }
             }
-            ActionPlanV2::AskUser { .. } | ActionPlanV2::CannotAnswer { .. } => {}
+            ActionPlanV2::ChatReply { intent } => {
+                note = Some(format_chat_reply_note(intent, slots.all_file_count));
+            }
+            ActionPlanV2::AskUser { reason } => {
+                if note.is_none() {
+                    note = Some(format_ask_user_note(reason, command, confidence));
+                }
+            }
+            ActionPlanV2::CannotAnswer { reason } => {
+                if note.is_none() {
+                    note = Some(format_cannot_answer_note(reason));
+                }
+            }
+        }
+
+        if let ActionPlanV2::AskUser { reason } = &plan {
+            if note.is_none() {
+                note = Some(format_ask_user_note(*reason, command, confidence));
+            }
         }
 
         let (disambiguation_files, disambiguation_folders) =
-            if matches!(plan, ActionPlanV2::AskUser { .. }) {
-                (
-                    slots.file_slots.iter().map(|(_, p)| p.clone()).collect(),
-                    slots.folder_slots.iter().map(|(_, d)| d.clone()).collect(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            build_disambiguation_lists(&plan, &slots);
 
         Ok(CommandPreviewReport {
             outcome: CommandPlanOutcome {
@@ -1715,6 +2182,16 @@ impl SbupEngine {
     ) -> Result<CommandPlanOutcome, EngineError> {
         let trimmed = command.trim();
         let lower = trimmed.to_lowercase();
+
+        if let Some(intent) = detect_basic_chat_intent(&lower) {
+            return Ok(CommandPlanOutcome {
+                plan: ActionPlanV2::ChatReply { intent },
+                confidence: 0.99,
+                prompt_text,
+                resolved_source: None,
+                manifest: None,
+            });
+        }
 
         if lower.starts_with("find ") || lower.starts_with("search ") {
             let query = trimmed
@@ -2460,7 +2937,7 @@ impl SbupEngine {
     }
 
     pub fn workspace_status(&self) -> WorkspaceStatusView {
-        let (root, indexed_files, db_size_bytes) = if let Some(ref store) = self.index {
+        let (root, indexed_files, db_size_bytes, embedder_mode) = if let Some(ref store) = self.index {
             let count = store.list_inventory_paths(".").map(|v| v.len()).unwrap_or(0);
             let db_bytes = std::fs::metadata(store.db_path())
                 .map(|m| m.len())
@@ -2469,20 +2946,19 @@ impl SbupEngine {
                 Some(store.root().to_string_lossy().to_string()),
                 count,
                 db_bytes,
+                store.embedder_mode().to_string(),
             )
         } else {
-            (None, 0, 0)
+            (None, 0, 0, String::new())
         };
-        let turbo_helper_available = env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("sbup-mft-helper.exe").is_file()))
-            .unwrap_or(false);
+        let turbo_helper_available = discover_ntfs_helper_exe().is_some();
         WorkspaceStatusView {
             root,
             indexed_files,
             db_size_bytes,
             has_brain: self.has_command_brain(),
             has_base_router: self.has_base_router(),
+            embedder_mode,
             personal_folder_count: self.personal_folder_count(),
             turbo_helper_available,
             use_app_data_db: self.use_app_data_db,
@@ -2603,6 +3079,33 @@ impl SbupEngine {
             EngineCommand::GetWorkspaceStatus => {
                 EngineEvent::WorkspaceStatus(self.workspace_status())
             }
+            EngineCommand::FastScanRoot {
+                root,
+                use_turbo_ntfs,
+            } => {
+                let already_open = self
+                    .index
+                    .as_ref()
+                    .and_then(|s| canonicalize_root(&root).ok().map(|c| c == s.root()))
+                    .unwrap_or(false);
+                if !already_open {
+                    let use_app_data = self.use_app_data_db;
+                    if let Err(e) = self.switch_workspace(&root, use_app_data, use_turbo_ntfs) {
+                        return EngineEvent::Error(e.to_string());
+                    }
+                }
+                let mut opts = self.default_refresh_options();
+                opts.use_turbo_ntfs = use_turbo_ntfs;
+                opts.tier1_only = true;
+                match self.refresh_index_with_options(".", &opts) {
+                    Ok(m) => EngineEvent::ScanProgress {
+                        files_seen: m.total_files,
+                        mode: m.scan_mode,
+                        elapsed_ms: m.elapsed_ms,
+                    },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
             EngineCommand::ScanRoot {
                 root,
                 use_turbo_ntfs,
@@ -2672,6 +3175,38 @@ impl SbupEngine {
                     Err(e) => EngineEvent::Error(e.to_string()),
                 }
             }
+            EngineCommand::ListScannedFiles {
+                subpath,
+                filter,
+                offset,
+                limit,
+            } => match self.list_scanned_files(&subpath, filter.as_deref(), offset, limit) {
+                Ok((total_count, files)) => EngineEvent::ScannedFilesList {
+                    subpath,
+                    total_count,
+                    files,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            EngineCommand::ListFolderChildren {
+                parent_rel_path,
+                include_excluded,
+            } => match self.list_folder_children(&parent_rel_path, include_excluded) {
+                Ok((folders, files, total_files_in_dir)) => EngineEvent::FolderChildrenReady {
+                    parent_rel_path,
+                    folders,
+                    files,
+                    total_files_in_dir,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            EngineCommand::PreviewFile {
+                rel_path,
+                max_chars,
+            } => match self.preview_file(&rel_path, max_chars) {
+                Ok(view) => EngineEvent::FilePreviewReady(view),
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
             EngineCommand::Search(q) => match self.search_files(&q) {
                 Ok(resp) => EngineEvent::SearchResults {
                     query: resp.query,

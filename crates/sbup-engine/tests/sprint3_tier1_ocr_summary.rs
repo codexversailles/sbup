@@ -306,3 +306,89 @@ fn sprint3_regression_dedup_dates_keep_names_and_empty_feedback() {
     assert!(!photo_row.plan.needs_review);
     assert_eq!(photo_row.plan.target_folder, "Photos");
 }
+
+#[test]
+fn sprint5_list_scanned_files_and_preview_contents() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("Notes")).expect("notes");
+    fs::create_dir_all(root.join("Media")).expect("media");
+
+    let note_body = "Quarterly planning review confirmed server latency dropped below 40 ms after indexing moved to SQLite WAL mode. All regional teams approved the offline rollout schedule for Q2. Backup verification passed with zero mismatches.";
+    fs::write(root.join("Notes/plan.txt"), note_body).expect("write txt");
+    let bmp = build_banner_bmp_bytes(&["HELLO"]);
+    fs::write(root.join("Media/banner.bmp"), &bmp).expect("write bmp");
+    fs::write(root.join("Media/blob.bin"), [0u8, 159, 146, 150, 0, 1, 2, 3]).expect("write bin");
+
+    let mut eng =
+        SbupEngine::open(root, IndexLocation::InsideRoot, UiPrefs::default(), None).expect("open");
+    eng.refresh_index(".").expect("scan");
+
+    let listed = eng.handle_command(EngineCommand::ListScannedFiles {
+        subpath: ".".to_string(),
+        filter: Some("plan".to_string()),
+        offset: 0,
+        limit: 50,
+    });
+    match listed {
+        EngineEvent::ScannedFilesList {
+            total_count, files, ..
+        } => {
+            assert_eq!(total_count, 1);
+            assert_eq!(files[0].rel_path, "Notes/plan.txt");
+            assert!(files[0].is_text_indexed);
+        }
+        other => panic!("unexpected list event: {other:?}"),
+    }
+
+    let txt_prev = eng.handle_command(EngineCommand::PreviewFile {
+        rel_path: "Notes/plan.txt".to_string(),
+        max_chars: 2048,
+    });
+    match txt_prev {
+        EngineEvent::FilePreviewReady(v) => {
+            assert_eq!(v.rel_path, "Notes/plan.txt");
+            assert_eq!(v.preview_kind, "text");
+            assert!(v.content.contains("SQLite WAL mode"));
+            assert!(!v.summary_sentences.is_empty());
+            assert!(v.image_data_url.is_none());
+            assert!(!v.truncated);
+        }
+        other => panic!("unexpected txt preview: {other:?}"),
+    }
+
+    let img_prev = eng.handle_command(EngineCommand::PreviewFile {
+        rel_path: "Media/banner.bmp".to_string(),
+        max_chars: 2048,
+    });
+    match img_prev {
+        EngineEvent::FilePreviewReady(v) => {
+            assert_eq!(v.preview_kind, "image");
+            assert!(
+                v.image_data_url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("data:image/bmp;base64,"))
+            );
+        }
+        other => panic!("unexpected img preview: {other:?}"),
+    }
+
+    let bin_prev = eng.handle_command(EngineCommand::PreviewFile {
+        rel_path: "Media/blob.bin".to_string(),
+        max_chars: 2048,
+    });
+    match bin_prev {
+        EngineEvent::FilePreviewReady(v) => {
+            assert_eq!(v.preview_kind, "binary");
+            assert!(v.content.is_empty());
+            assert!(v.image_data_url.is_none());
+        }
+        other => panic!("unexpected bin preview: {other:?}"),
+    }
+
+    let escape = eng.handle_command(EngineCommand::PreviewFile {
+        rel_path: "../outside.txt".to_string(),
+        max_chars: 2048,
+    });
+    assert!(matches!(escape, EngineEvent::Error(_)));
+}

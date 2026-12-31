@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use sbup_api::{OcrPageResult, OcrWordBox, SearchHitView, SearchQuery};
+use sbup_api::{
+    FolderChildDirView, OcrPageResult, OcrWordBox, ScannedFileItemView, SearchHitView, SearchQuery,
+};
 use sbup_contracts::{
     ALLOWED_DOCUMENT_EXTENSIONS, DedupRules, EMBEDDED_DEDUP_RULES_JSON, EMBEDDED_RRF_CONFIG_JSON,
     EMBEDDED_SCHEMA_SQL, RrfConfig,
@@ -23,6 +25,7 @@ use sbup_extract::{
 use sbup_ntfs::{
     ExclusionPolicy, FolderRollup, INTERNAL_STATE_DIR, MftUsnScanner, NtfsGuardError,
     ResolveOptions, canonicalize_root, compute_drive_map, compute_file_hashes,
+    detect_protected_bundles, find_enclosing_bundle,
     safe_resolve_under_root, safe_walk_files,
 };
 use serde::{Deserialize, Serialize};
@@ -489,6 +492,14 @@ impl IndexStore {
         self.embedder.mode()
     }
 
+    pub fn embed_document_f32(&self, text: &str) -> Vec<f32> {
+        self.embedder.encode_f32(text)
+    }
+
+    pub fn has_neural_embedder(&self) -> bool {
+        self.embedder.is_neural_semantic()
+    }
+
     pub fn open_connection(&self) -> Result<Connection, IndexError> {
         register_sqlite_vec();
         let conn = Connection::open(&self.db_path)?;
@@ -658,14 +669,15 @@ impl IndexStore {
         let now_iso = now_utc_iso();
 
         let mut conn = self.open_connection()?;
-        let mut existing: HashMap<String, (u64, i64, i64, i64, i64)> = HashMap::new();
+        let mut existing: HashMap<String, (u64, i64, i64, i64, i64, bool)> = HashMap::new();
         {
             if norm_sub == "." {
                 let mut stmt = conn.prepare(
-                    "SELECT rel_path, size_bytes, mtime_ns, is_excluded, is_text_indexed, ocr_applied
+                    "SELECT rel_path, size_bytes, mtime_ns, is_excluded, is_text_indexed, ocr_applied, blake3
                      FROM files_inventory",
                 )?;
                 let rows = stmt.query_map([], |r| {
+                    let b3: String = r.get(6)?;
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)? as u64,
@@ -673,20 +685,22 @@ impl IndexStore {
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
+                        !b3.is_empty(),
                     ))
                 })?;
                 for row in rows {
-                    let (rel, sz, mt, excl, is_txt, ocr_ap) = row?;
-                    existing.insert(rel, (sz, mt, excl, is_txt, ocr_ap));
+                    let (rel, sz, mt, excl, is_txt, ocr_ap, has_b3) = row?;
+                    existing.insert(rel, (sz, mt, excl, is_txt, ocr_ap, has_b3));
                 }
             } else {
                 let prefix = format!("{norm_sub}/%");
                 let mut stmt = conn.prepare(
-                    "SELECT rel_path, size_bytes, mtime_ns, is_excluded, is_text_indexed, ocr_applied
+                    "SELECT rel_path, size_bytes, mtime_ns, is_excluded, is_text_indexed, ocr_applied, blake3
                      FROM files_inventory
                      WHERE rel_path = ?1 OR rel_path LIKE ?2",
                 )?;
                 let rows = stmt.query_map(params![norm_sub, prefix], |r| {
+                    let b3: String = r.get(6)?;
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)? as u64,
@@ -694,11 +708,12 @@ impl IndexStore {
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
+                        !b3.is_empty(),
                     ))
                 })?;
                 for row in rows {
-                    let (rel, sz, mt, excl, is_txt, ocr_ap) = row?;
-                    existing.insert(rel, (sz, mt, excl, is_txt, ocr_ap));
+                    let (rel, sz, mt, excl, is_txt, ocr_ap, has_b3) = row?;
+                    existing.insert(rel, (sz, mt, excl, is_txt, ocr_ap, has_b3));
                 }
             }
         }
@@ -778,12 +793,18 @@ impl IndexStore {
                         .rsplit_once('/')
                         .map(|(p, _)| photo_album_dirs.contains(&p.to_ascii_lowercase()))
                         .unwrap_or(false));
-            if let Some(&(prev_size, prev_mtime, prev_excl, prev_text, prev_ocr)) =
+            if let Some(&(prev_size, prev_mtime, prev_excl, prev_text, prev_ocr, prev_has_b3)) =
                 existing.get(&entry.rel_path)
             {
                 let same_meta = prev_size == entry.size_bytes
                     && prev_mtime == entry.mtime_ns
                     && prev_excl == want_excl;
+                let needs_tier2_upgrade = !opts.tier1_only
+                    && !entry.is_excluded
+                    && is_doc_or_ocr
+                    && entry.size_bytes > 0
+                    && !prev_has_b3
+                    && !is_photo_album_img;
                 let needs_ocr_retry = !opts.tier1_only
                     && !entry.is_excluded
                     && opts.ocr_enabled
@@ -791,7 +812,7 @@ impl IndexStore {
                     && prev_text == 0
                     && prev_ocr == 0
                     && is_ocr_candidate_extension(&entry.ext);
-                if same_meta && !needs_ocr_retry {
+                if same_meta && !needs_tier2_upgrade && !needs_ocr_retry {
                     unchanged += 1;
                     continue;
                 }
@@ -838,7 +859,7 @@ impl IndexStore {
             hashes: sbup_ntfs::FileHashes,
             extracted_doc: Option<ExtractedDocument>,
             base_needs_ocr: bool,
-            chunks_with_vecs: Vec<(DocumentChunk, Vec<u8>)>,
+            chunks_with_vecs: Vec<(DocumentChunk, Option<Vec<u8>>)>,
             sketch: Option<dedup::CachedSketch>,
         }
 
@@ -929,15 +950,26 @@ impl IndexStore {
 
             let mut chunks_with_vecs = Vec::new();
             let mut sketch = None;
+            let neural_vec_chunk_cap = if self.embedder.is_neural_semantic() {
+                2usize
+            } else {
+                usize::MAX
+            };
             if !will_run_ocr {
                 if let Some(ref doc) = extracted_doc {
                     if !doc.cleaned_text.is_empty() {
                         let chunks = chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
                         chunks_with_vecs.reserve(chunks.len());
-                        for ch in chunks {
-                            let passage = format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
-                            let vec = self.embedder.encode_int8(&passage);
-                            chunks_with_vecs.push((ch, int8_to_bytes(&vec)));
+                        for (idx, ch) in chunks.into_iter().enumerate() {
+                            let vec_opt = if idx < neural_vec_chunk_cap {
+                                let passage =
+                                    format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
+                                let vec = self.embedder.encode_int8(&passage);
+                                Some(int8_to_bytes(&vec))
+                            } else {
+                                None
+                            };
+                            chunks_with_vecs.push((ch, vec_opt));
                         }
                         sketch = Some(dedup::build_cached_sketch(
                             &doc.content_hash,
@@ -1074,12 +1106,22 @@ impl IndexStore {
                         if !doc.cleaned_text.is_empty() {
                             let chunks =
                                 chunk_document(&entry.rel_path, &doc.title, &doc.cleaned_text);
+                            let neural_vec_chunk_cap = if self.embedder.is_neural_semantic() {
+                                2usize
+                            } else {
+                                usize::MAX
+                            };
                             item.chunks_with_vecs.clear();
-                            for ch in chunks {
-                                let passage =
-                                    format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
-                                let vec = self.embedder.encode_int8(&passage);
-                                item.chunks_with_vecs.push((ch, int8_to_bytes(&vec)));
+                            for (idx, ch) in chunks.into_iter().enumerate() {
+                                let vec_opt = if idx < neural_vec_chunk_cap {
+                                    let passage =
+                                        format!("{}\n{}\n{}", ch.title, ch.heading_path, ch.text);
+                                    let vec = self.embedder.encode_int8(&passage);
+                                    Some(int8_to_bytes(&vec))
+                                } else {
+                                    None
+                                };
+                                item.chunks_with_vecs.push((ch, vec_opt));
                             }
                             if !existing_sketches.contains(&doc.content_hash) {
                                 item.sketch = Some(dedup::build_cached_sketch(
@@ -1112,7 +1154,7 @@ impl IndexStore {
                                 now_iso,
                             ])?;
                         }
-                        for (ch, vec_bytes) in item.chunks_with_vecs {
+                        for (ch, vec_opt) in item.chunks_with_vecs {
                             {
                                 let mut ch_stmt = tx.prepare_cached(
                                     "INSERT INTO chunks(doc_id, chunk_index, title, heading_path, text, char_count, token_count)
@@ -1128,8 +1170,8 @@ impl IndexStore {
                                     (ch.char_count / 4).max(1) as i64,
                                 ])?;
                             }
-                            let chunk_id = tx.last_insert_rowid();
-                            {
+                            if let Some(vec_bytes) = vec_opt {
+                                let chunk_id = tx.last_insert_rowid();
                                 let mut vec_stmt = tx.prepare_cached(
                                     "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?1, vec_int8(?2))",
                                 )?;
@@ -1569,7 +1611,7 @@ impl IndexStore {
 
         let mut vec_by_doc: HashMap<String, (usize, RowData)> = HashMap::new();
         if !fast_path && !query.query.trim().is_empty() {
-            let q_vec = self.embedder.encode_int8(&query.query);
+            let q_vec = self.embedder.encode_query_int8(&query.query);
             if !is_zero_vector(&q_vec) {
                 let mut stmt = conn.prepare_cached(
                     "SELECT v.distance, c.doc_id, c.title, c.heading_path, c.text, f.ext, f.mtime_ns
@@ -1590,12 +1632,17 @@ impl IndexStore {
                         r.get::<_, i64>(6)?,
                     ))
                 })?;
+                let max_vec_dist = if self.embedder.is_neural_semantic() {
+                    0.48
+                } else {
+                    0.85
+                };
                 for row in rows {
                     let (dist_opt, doc_id, title, heading_path, text, ext, mtime_ns) = row?;
                     let Some(dist) = dist_opt else {
                         continue;
                     };
-                    if dist > 0.85 || !matches_meta(&ext, mtime_ns) {
+                    if dist > max_vec_dist || !matches_meta(&ext, mtime_ns) {
                         continue;
                     }
                     if !vec_by_doc.contains_key(&doc_id) {
@@ -1960,6 +2007,221 @@ impl IndexStore {
         Ok(out)
     }
 
+    pub fn list_scanned_files(
+        &self,
+        subpath: &str,
+        filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<ScannedFileItemView>), IndexError> {
+        let (norm_sub, _) = safe_resolve_under_root(
+            &self.root,
+            subpath,
+            ResolveOptions {
+                allow_dot: true,
+                allow_internal: false,
+                allow_quarantine: false,
+            },
+        )?;
+        let cap = limit.clamp(1, 10_000);
+        let filter_norm = filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let prefix = if norm_sub == "." {
+            None
+        } else {
+            Some(format!("{norm_sub}/"))
+        };
+        let conn = self.open_read_connection()?;
+        let mut total = 0usize;
+        let mut page = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT rel_path, ext, size_bytes, mtime_ns, is_text_indexed, ocr_applied, is_excluded
+                 FROM files_inventory
+                 ORDER BY is_text_indexed DESC, mtime_ns DESC, rel_path ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ScannedFileItemView {
+                    rel_path: r.get(0)?,
+                    ext: r.get(1)?,
+                    size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    mtime_ns: r.get(3)?,
+                    is_text_indexed: r.get::<_, i64>(4)? != 0,
+                    ocr_applied: r.get::<_, i64>(5)? != 0,
+                    is_excluded: r.get::<_, i64>(6)? != 0,
+                })
+            })?;
+            for row in rows {
+                let item = row?;
+                if let Some(ref pfx) = prefix {
+                    if item.rel_path != norm_sub && !item.rel_path.starts_with(pfx) {
+                        continue;
+                    }
+                }
+                if let Some(ref needle) = filter_norm {
+                    if !item.rel_path.to_ascii_lowercase().contains(needle)
+                        && !item.ext.to_ascii_lowercase().contains(needle)
+                    {
+                        continue;
+                    }
+                }
+                if total >= offset && page.len() < cap {
+                    page.push(item);
+                }
+                total += 1;
+            }
+        }
+        drop(conn);
+        Ok((total, page))
+    }
+
+    pub fn list_folder_children(
+        &self,
+        parent_rel_path: &str,
+        include_excluded: bool,
+    ) -> Result<(Vec<FolderChildDirView>, Vec<ScannedFileItemView>, usize), IndexError> {
+        let (norm_parent, _) = safe_resolve_under_root(
+            &self.root,
+            parent_rel_path,
+            ResolveOptions {
+                allow_dot: true,
+                allow_internal: false,
+                allow_quarantine: false,
+            },
+        )?;
+        let prefix = if norm_parent == "." {
+            String::new()
+        } else {
+            format!("{norm_parent}/")
+        };
+
+        let conn = self.open_read_connection()?;
+        let mut dir_map: BTreeMap<String, (usize, u64, bool)> = BTreeMap::new();
+        let mut direct_files: Vec<ScannedFileItemView> = Vec::new();
+        let mut total_direct = 0usize;
+        const DIRECT_FILE_CAP: usize = 600;
+
+        {
+            let sql = if prefix.is_empty() {
+                "SELECT rel_path, ext, size_bytes, mtime_ns, is_text_indexed, ocr_applied, is_excluded
+                 FROM files_inventory
+                 ORDER BY rel_path ASC"
+            } else {
+                "SELECT rel_path, ext, size_bytes, mtime_ns, is_text_indexed, ocr_applied, is_excluded
+                 FROM files_inventory
+                 WHERE rel_path LIKE ?1
+                 ORDER BY rel_path ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ScannedFileItemView> {
+                Ok(ScannedFileItemView {
+                    rel_path: r.get(0)?,
+                    ext: r.get(1)?,
+                    size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    mtime_ns: r.get(3)?,
+                    is_text_indexed: r.get::<_, i64>(4)? != 0,
+                    ocr_applied: r.get::<_, i64>(5)? != 0,
+                    is_excluded: r.get::<_, i64>(6)? != 0,
+                })
+            };
+
+            let mut handle_item = |item: ScannedFileItemView| {
+                if !include_excluded && item.is_excluded {
+                    return;
+                }
+                let rest = if prefix.is_empty() {
+                    item.rel_path.as_str()
+                } else if let Some(stripped) = item.rel_path.strip_prefix(&prefix) {
+                    stripped
+                } else {
+                    return;
+                };
+                if rest.is_empty() {
+                    return;
+                }
+                if let Some((child_dir, _)) = rest.split_once('/') {
+                    let child_rel = if prefix.is_empty() {
+                        child_dir.to_string()
+                    } else {
+                        format!("{prefix}{child_dir}")
+                    };
+                    let entry = dir_map.entry(child_rel).or_insert((0, 0, true));
+                    entry.0 += 1;
+                    entry.1 = entry.1.saturating_add(item.size_bytes);
+                    if !item.is_excluded {
+                        entry.2 = false;
+                    }
+                } else {
+                    total_direct += 1;
+                    if direct_files.len() < DIRECT_FILE_CAP {
+                        direct_files.push(item);
+                    }
+                }
+            };
+
+            if prefix.is_empty() {
+                for row in stmt.query_map([], map_row)? {
+                    handle_item(row?);
+                }
+            } else {
+                let like_pat = format!("{prefix}%");
+                for row in stmt.query_map(params![like_pat], map_row)? {
+                    handle_item(row?);
+                }
+            }
+        }
+        drop(conn);
+
+        let mut folders: Vec<FolderChildDirView> = dir_map
+            .into_iter()
+            .map(|(rel_path, (file_count, total_bytes, is_excluded))| {
+                let name = rel_path
+                    .rsplit_once('/')
+                    .map(|(_, n)| n)
+                    .unwrap_or(&rel_path)
+                    .to_string();
+                FolderChildDirView {
+                    rel_path,
+                    name,
+                    file_count,
+                    total_bytes,
+                    is_excluded,
+                }
+            })
+            .collect();
+        folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        direct_files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
+        Ok((folders, direct_files, total_direct))
+    }
+
+    pub fn get_file_inventory_meta(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<(u64, i64, bool, bool)>, IndexError> {
+        let (norm, _) = safe_resolve_under_root(&self.root, rel_path, ResolveOptions::default())?;
+        let conn = self.open_read_connection()?;
+        let row = conn
+            .query_row(
+                "SELECT size_bytes, mtime_ns, is_text_indexed, ocr_applied
+                 FROM files_inventory
+                 WHERE rel_path = ?1",
+                params![norm],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        drop(conn);
+        Ok(row)
+    }
+
     pub fn load_or_extract_media_headers(
         &self,
         entries: &[InventoryEntry],
@@ -2082,6 +2344,7 @@ impl IndexStore {
         max_folders: usize,
     ) -> Result<CandidateSlots, IndexError> {
         let all_paths = self.list_inventory_paths(".")?;
+        let protected_bundles = detect_protected_bundles(&all_paths);
         let cmd_lower = command.to_lowercase();
         let cmd_tokens: HashSet<String> = fts_token_re()
             .find_iter(command)
@@ -2096,9 +2359,15 @@ impl IndexStore {
         let mut folder_set: HashSet<String> = HashSet::new();
         let mut basename_to_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for rel in &all_paths {
+            if find_enclosing_bundle(rel, &protected_bundles).is_some() {
+                continue;
+            }
             let parts: Vec<&str> = rel.split('/').collect();
             for depth in 1..parts.len() {
-                folder_set.insert(parts[..depth].join("/"));
+                let fld = parts[..depth].join("/");
+                if find_enclosing_bundle(&fld, &protected_bundles).is_none() {
+                    folder_set.insert(fld);
+                }
             }
             if let Some(base) = parts.last() {
                 basename_to_paths
@@ -2109,7 +2378,9 @@ impl IndexStore {
         }
         if let Ok(walk) = safe_walk_files(&self.root, ".") {
             for f in walk.folders {
-                folder_set.insert(f);
+                if find_enclosing_bundle(&f, &protected_bundles).is_none() {
+                    folder_set.insert(f);
+                }
             }
         }
 
@@ -2144,6 +2415,9 @@ impl IndexStore {
         let mut scored_files: Vec<(i32, usize, String)> = all_paths
             .iter()
             .filter(|rel| {
+                if find_enclosing_bundle(rel, &protected_bundles).is_some() {
+                    return false;
+                }
                 let b = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
                 !matches!(b.as_str(), "desktop.ini" | "thumbs.db" | ".ds_store")
             })
