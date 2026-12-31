@@ -173,6 +173,38 @@ export interface TaughtFolderView {
   sample_files: string[];
 }
 
+export interface FolderAccuracyView {
+  folder: string;
+  description: string;
+  taught: boolean;
+  total_files: number;
+  correct_files: number;
+  accuracy_pct: number;
+}
+
+export interface SortAccuracyMismatchView {
+  rel_path: string;
+  actual_folder: string;
+  predicted_folder: string;
+  confidence: number;
+  source_label: string;
+}
+
+export interface SortAccuracyReportView {
+  evaluated_files: number;
+  correct_files: number;
+  confident_files: number;
+  confident_correct: number;
+  review_files: number;
+  overall_accuracy_pct: number;
+  confident_accuracy_pct: number;
+  coverage_pct: number;
+  avg_confidence_pct: number;
+  per_folder: FolderAccuracyView[];
+  mismatches: SortAccuracyMismatchView[];
+  elapsed_ms: number;
+}
+
 export interface RustErrorLogEntry {
   id: number;
   timestamp_ms: number;
@@ -210,6 +242,7 @@ export type EngineCommand =
   | { TeachFolder: { folder_rel_path: string; description: string } }
   | { ForgetFolder: { folder_rel_path: string } }
   | 'ListTaughtFolders'
+  | { CheckSortAccuracy: { subpath: string } }
   | { RecordFeedback: { rel_path: string; chosen_folder: string } }
   | { ApplyManifest: { manifest_id: string; expected_sha256: string } }
   | { UndoTransaction: { tx_id: string } }

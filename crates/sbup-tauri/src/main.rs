@@ -77,6 +77,7 @@ fn command_label(cmd: &EngineCommand) -> &'static str {
         EngineCommand::TeachFolder { .. } => "TeachFolder",
         EngineCommand::ForgetFolder { .. } => "ForgetFolder",
         EngineCommand::ListTaughtFolders => "ListTaughtFolders",
+        EngineCommand::CheckSortAccuracy { .. } => "CheckSortAccuracy",
         EngineCommand::RecordFeedback { .. } => "RecordFeedback",
         EngineCommand::ApplyManifest { .. } => "ApplyManifest",
         EngineCommand::UndoTransaction { .. } => "UndoTransaction",

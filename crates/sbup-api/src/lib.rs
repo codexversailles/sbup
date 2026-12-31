@@ -194,6 +194,41 @@ pub struct TaughtFolderView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FolderAccuracyView {
+    pub folder: String,
+    pub description: String,
+    pub taught: bool,
+    pub total_files: usize,
+    pub correct_files: usize,
+    pub accuracy_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortAccuracyMismatchView {
+    pub rel_path: String,
+    pub actual_folder: String,
+    pub predicted_folder: String,
+    pub confidence: f32,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortAccuracyReportView {
+    pub evaluated_files: usize,
+    pub correct_files: usize,
+    pub confident_files: usize,
+    pub confident_correct: usize,
+    pub review_files: usize,
+    pub overall_accuracy_pct: f32,
+    pub confident_accuracy_pct: f32,
+    pub coverage_pct: f32,
+    pub avg_confidence_pct: f32,
+    pub per_folder: Vec<FolderAccuracyView>,
+    pub mismatches: Vec<SortAccuracyMismatchView>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EngineCommand {
     OpenWorkspace {
         root: String,
@@ -236,6 +271,7 @@ pub enum EngineCommand {
     TeachFolder { folder_rel_path: String, description: String },
     ForgetFolder { folder_rel_path: String },
     ListTaughtFolders,
+    CheckSortAccuracy { subpath: String },
     RecordFeedback { rel_path: String, chosen_folder: String },
     ApplyManifest { manifest_id: String, expected_sha256: String },
     UndoTransaction { tx_id: String },
@@ -318,6 +354,7 @@ pub enum EngineEvent {
     PersonalTrainerReady { folder_count: usize, file_count: usize, elapsed_ms: f64 },
     FolderTaught { folder: TaughtFolderView, total_taught: usize, elapsed_ms: f64 },
     TaughtFoldersList { folders: Vec<TaughtFolderView> },
+    SortAccuracyReady(SortAccuracyReportView),
     JournalHistory { entries: Vec<JournalTxView> },
     FileOpened { rel_path: String, revealed: bool },
     Error(String),

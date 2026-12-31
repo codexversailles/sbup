@@ -58,6 +58,7 @@ import type {
   RustErrorLogEntry,
   ScannedFileItemView,
   SearchHitView,
+  SortAccuracyReportView,
   SortModeDto,
   TaughtFolderView,
   UiPrefs,
@@ -395,6 +396,8 @@ export default function App() {
   const [teachDescription, setTeachDescription] = useState('');
   const [teachBusy, setTeachBusy] = useState(false);
   const [teachFeedback, setTeachFeedback] = useState<string | null>(null);
+  const [accuracyReport, setAccuracyReport] = useState<SortAccuracyReportView | null>(null);
+  const [accuracyLoading, setAccuracyLoading] = useState(false);
   const [journal, setJournal] = useState<JournalTxView[]>([]);
   const [scannedFiles, setScannedFiles] = useState<ScannedFileItemView[]>([]);
   const [scannedTotal, setScannedTotal] = useState(0);
@@ -875,6 +878,21 @@ export default function App() {
     const ev = await dispatchCommand('ListTaughtFolders');
     if ('TaughtFoldersList' in ev) {
       setTaughtFolders((ev.TaughtFoldersList as { folders: TaughtFolderView[] }).folders);
+    }
+  };
+
+  const runAccuracyCheck = async () => {
+    if (!status.root) return;
+    setAccuracyLoading(true);
+    setInspectorOpen(true);
+    setInspectorTab('workspace');
+    try {
+      const ev = await dispatchCommand({ CheckSortAccuracy: { subpath: '.' } });
+      if ('SortAccuracyReady' in ev) {
+        setAccuracyReport(ev.SortAccuracyReady as SortAccuracyReportView);
+      }
+    } finally {
+      setAccuracyLoading(false);
     }
   };
 
@@ -2058,7 +2076,43 @@ export default function App() {
                                     />
                                     Split RAW
                                   </label>
+                                  <button
+                                    type="button"
+                                    disabled={accuracyLoading}
+                                    onClick={() => void runAccuracyCheck()}
+                                    className="tactile ml-auto flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
+                                  >
+                                    <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                    {accuracyLoading ? 'Checking...' : 'Check Accuracy'}
+                                  </button>
                                 </div>
+
+                                {msg.sort.rows.length > 0 && (() => {
+                                  const avgConf =
+                                    (msg.sort.rows.reduce((acc, r) => acc + r.confidence, 0) /
+                                      msg.sort.rows.length) *
+                                    100;
+                                  const highConf = msg.sort.rows.filter((r) => !r.needs_review).length;
+                                  return (
+                                    <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[#0c0f17] px-3 py-2 text-[11px] text-slate-300">
+                                      <span className="tabular-nums font-medium text-emerald-300">
+                                        Avg confidence {avgConf.toFixed(0)}%
+                                      </span>
+                                      <span className="text-slate-600">·</span>
+                                      <span className="tabular-nums">
+                                        {highConf}/{msg.sort.rows.length} auto-routed
+                                      </span>
+                                      {msg.sort.personal_routed_count > 0 && (
+                                        <>
+                                          <span className="text-slate-600">·</span>
+                                          <span className="tabular-nums text-sky-300">
+                                            {msg.sort.personal_routed_count} via learned folders
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
 
                                 {msg.sort.manifest &&
                                   renderVisualFolderTransfers(
@@ -2733,6 +2787,125 @@ export default function App() {
                         </span>
                       </div>
                     </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#141824] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        Sort Accuracy Check
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!status.root || accuracyLoading}
+                        onClick={() => void runAccuracyCheck()}
+                        className="tactile rounded-lg bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25 disabled:opacity-40"
+                      >
+                        {accuracyLoading ? 'Evaluating...' : 'Run Check'}
+                      </button>
+                    </div>
+
+                    {!accuracyReport ? (
+                      <p className="mt-2 leading-relaxed text-slate-400">
+                        Tests how accurately Sbup routes files back into their true folders without peeking at folder paths.
+                      </p>
+                    ) : accuracyReport.evaluated_files === 0 ? (
+                      <p className="mt-2 leading-relaxed text-slate-400">
+                        No organized subfolder files found to evaluate yet. Put files in folders or teach folders first.
+                      </p>
+                    ) : (
+                      <div className="mt-3 space-y-3">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="rounded-lg bg-[#0c0f17] p-2.5">
+                            <div className="text-[10px] text-slate-500">Confident Accuracy</div>
+                            <div className="mt-0.5 text-base font-semibold tabular-nums text-emerald-300">
+                              {accuracyReport.confident_accuracy_pct.toFixed(1)}%
+                            </div>
+                            <div className="text-[10px] tabular-nums text-slate-500">
+                              {accuracyReport.confident_correct}/{accuracyReport.confident_files} auto-routed
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#0c0f17] p-2.5">
+                            <div className="text-[10px] text-slate-500">Overall Match</div>
+                            <div className="mt-0.5 text-base font-semibold tabular-nums text-white">
+                              {accuracyReport.overall_accuracy_pct.toFixed(1)}%
+                            </div>
+                            <div className="text-[10px] tabular-nums text-slate-500">
+                              {accuracyReport.correct_files}/{accuracyReport.evaluated_files} files ·{' '}
+                              {accuracyReport.elapsed_ms.toFixed(0)} ms
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px] text-slate-400">
+                          <span>Auto-route coverage: {accuracyReport.coverage_pct.toFixed(0)}%</span>
+                          <span>Avg conf: {accuracyReport.avg_confidence_pct.toFixed(0)}%</span>
+                        </div>
+
+                        {accuracyReport.per_folder.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                              Per Folder
+                            </div>
+                            {accuracyReport.per_folder.slice(0, 8).map((pf) => (
+                              <div key={pf.folder} className="space-y-1 rounded-lg bg-[#0c0f17] p-2">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="flex min-w-0 items-center gap-1.5 truncate font-mono text-slate-200">
+                                    {pf.taught && (
+                                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                                    )}
+                                    <span className="truncate">{pf.folder}</span>
+                                  </span>
+                                  <span className="shrink-0 tabular-nums text-slate-300">
+                                    {pf.accuracy_pct.toFixed(0)}% ({pf.correct_files}/{pf.total_files})
+                                  </span>
+                                </div>
+                                <div className="h-1 overflow-hidden rounded-full bg-white/[0.06]">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      pf.accuracy_pct >= 80
+                                        ? 'bg-emerald-400'
+                                        : pf.accuracy_pct >= 50
+                                          ? 'bg-amber-400'
+                                          : 'bg-rose-400'
+                                    }`}
+                                    style={{ width: `${Math.max(4, pf.accuracy_pct)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {accuracyReport.mismatches.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300/80">
+                              Sample Mismatches ({accuracyReport.mismatches.length})
+                            </div>
+                            <div className="scroller max-h-40 space-y-1 overflow-y-auto pr-1">
+                              {accuracyReport.mismatches.map((mm) => (
+                                <button
+                                  key={mm.rel_path}
+                                  type="button"
+                                  onMouseEnter={() => setHoveredRelPath(mm.rel_path)}
+                                  onMouseLeave={() =>
+                                    setHoveredRelPath((cur) => (cur === mm.rel_path ? null : cur))
+                                  }
+                                  onClick={() => void openFilePreview(mm.rel_path)}
+                                  className="tactile block w-full rounded-lg bg-[#0c0f17] p-2 text-left text-[11px] hover:bg-white/[0.05]"
+                                >
+                                  <div className="truncate font-mono text-slate-200">{basename(mm.rel_path)}</div>
+                                  <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                                    True: <span className="text-emerald-300">{mm.actual_folder}</span> · Got:{' '}
+                                    <span className="text-amber-300">{mm.predicted_folder}</span> (
+                                    {(mm.confidence * 100).toFixed(0)}%)
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {activeSummary ? (

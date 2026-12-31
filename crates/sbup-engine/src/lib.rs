@@ -9,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sbup_api::{
     DedupClusterView, DriveFolderView, EngineCommand, EngineEvent, FilePreviewView,
-    FolderChildDirView, JournalTxView, ScannedFileItemView, SearchHitView, SearchQuery,
-    SortModeDto, SortRowView, TaughtFolderView, UiPrefs, WorkspaceStatusView,
+    FolderAccuracyView, FolderChildDirView, JournalTxView, ScannedFileItemView, SearchHitView,
+    SearchQuery, SortAccuracyMismatchView, SortAccuracyReportView, SortModeDto, SortRowView,
+    TaughtFolderView, UiPrefs, WorkspaceStatusView,
 };
 use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
@@ -2676,6 +2677,293 @@ impl SbupEngine {
         Ok(list)
     }
 
+    pub fn check_sort_accuracy(&self, subpath: &str) -> Result<SortAccuracyReportView, EngineError> {
+        let t0 = std::time::Instant::now();
+        let store = self.index()?;
+        let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
+
+        let all_inventory_paths = store.list_inventory_paths(".")?;
+        let protected_bundles = detect_protected_bundles(&all_inventory_paths);
+        let active_entries = store.list_active_inventory_entries(subpath)?;
+        let indexed_docs_map: HashMap<String, IndexedDocumentText> = store
+            .list_indexed_documents(subpath)?
+            .into_iter()
+            .map(|d| (d.rel_path.clone(), d))
+            .collect();
+
+        let guard = router_lock
+            .lock()
+            .map_err(|_| EngineError::InvalidArgument("router lock poisoned".to_string()))?;
+        let taught_set: HashSet<String> = guard
+            .personal()
+            .folders()
+            .iter()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
+        let has_semantic_taught = guard.personal().has_semantic_profiles();
+
+        let mut candidates: Vec<(&InventoryEntry, String, bool)> = Vec::new();
+        for entry in &active_entries {
+            if find_enclosing_bundle(&entry.rel_path, &protected_bundles).is_some() {
+                continue;
+            }
+            let Some((parent, _)) = entry.rel_path.rsplit_once('/') else {
+                continue;
+            };
+            let parent_low = parent.to_ascii_lowercase();
+            let first_seg = parent_low.split('/').next().unwrap_or("");
+            if matches!(
+                first_seg,
+                ".sbup"
+                    | ".sbup_quarantine"
+                    | "review_queue"
+                    | "inbox"
+                    | "unsorted"
+                    | "temp"
+                    | "tmp"
+            ) {
+                continue;
+            }
+            let is_taught = taught_set.contains(&parent_low)
+                || taught_set
+                    .iter()
+                    .any(|tf| parent_low.starts_with(&format!("{tf}/")));
+            let matched_folder = if is_taught {
+                guard
+                    .personal()
+                    .folders()
+                    .iter()
+                    .find(|tf| {
+                        let tl = tf.to_ascii_lowercase();
+                        parent_low == tl || parent_low.starts_with(&format!("{tl}/"))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| parent.to_string())
+            } else {
+                parent.to_string()
+            };
+            candidates.push((entry, matched_folder, is_taught));
+        }
+
+        candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.rel_path.cmp(&b.0.rel_path)));
+        let max_eval = 220usize;
+        if candidates.len() > max_eval {
+            let stride = candidates.len() as f64 / max_eval as f64;
+            let mut sub = Vec::with_capacity(max_eval);
+            for i in 0..max_eval {
+                let pick = ((i as f64) * stride) as usize;
+                sub.push(candidates[pick.min(candidates.len() - 1)].clone());
+            }
+            candidates = sub;
+        }
+
+        let max_year = current_utc_year();
+        let mut evaluated_files = 0usize;
+        let mut correct_files = 0usize;
+        let mut confident_files = 0usize;
+        let mut confident_correct = 0usize;
+        let mut review_files = 0usize;
+        let mut conf_sum = 0.0f64;
+        let mut per_folder_counts: HashMap<String, (usize, usize, bool)> = HashMap::new();
+        let mut mismatches: Vec<SortAccuracyMismatchView> = Vec::new();
+
+        for (entry, actual_folder, is_taught) in candidates {
+            let file_name = Path::new(&entry.rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&entry.rel_path);
+            let clean_ext = normalize_ext(&entry.ext);
+            let doc_opt = indexed_docs_map.get(&entry.rel_path);
+            let doc_text = doc_opt.map(|d| d.text.as_str()).unwrap_or("");
+            let file_emb: Option<Vec<f32>> = if has_semantic_taught {
+                let snippet = if !doc_text.is_empty() {
+                    format!(
+                        "{file_name}\n{}",
+                        doc_text.chars().take(600).collect::<String>()
+                    )
+                } else if is_plain_text_preview_ext(&clean_ext)
+                    && entry.size_bytes <= 1024 * 1024
+                {
+                    let body = safe_resolve_under_root(
+                        store.root(),
+                        &entry.rel_path,
+                        ResolveOptions::default(),
+                    )
+                    .ok()
+                    .and_then(|(_, abs)| read_bounded_text_preview(&abs, 2048))
+                    .unwrap_or_default();
+                    format!("{file_name}\n{}", body.chars().take(600).collect::<String>())
+                } else {
+                    format!("{file_name} .{clean_ext}")
+                };
+                Some(store.embed_document_f32(&snippet))
+            } else {
+                None
+            };
+
+            let pred_row_opt = if is_sortable_document_path(file_name) {
+                let boxes_slice = doc_opt.map(|d| d.ocr_boxes.as_slice()).unwrap_or(&[]);
+                if boxes_slice.is_empty() {
+                    guard
+                        .route_document_with_embedding(
+                            file_name,
+                            "",
+                            doc_text,
+                            None,
+                            None,
+                            file_emb.as_deref(),
+                        )
+                        .ok()
+                } else {
+                    let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
+                    guard
+                        .route_document_with_embedding(
+                            file_name,
+                            "",
+                            doc_text,
+                            Some(&paras),
+                            Some(&boxes),
+                            file_emb.as_deref(),
+                        )
+                        .ok()
+                }
+            } else if has_semantic_taught {
+                guard
+                    .route_nondoc_with_personal(file_name, "", doc_text, file_emb.as_deref())
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        route_nondoc_metadata_only(file_name, &clean_ext, max_year, false)
+                            .ok()
+                            .flatten()
+                    })
+            } else {
+                route_nondoc_metadata_only(file_name, &clean_ext, max_year, false)
+                    .ok()
+                    .flatten()
+            };
+
+            let Some(pred_row) = pred_row_opt else {
+                continue;
+            };
+            evaluated_files += 1;
+            conf_sum += pred_row.plan.confidence as f64;
+
+            let pred_folder = pred_row.plan.target_folder.trim_matches('/').to_string();
+            let actual_low = actual_folder.to_ascii_lowercase();
+            let pred_low = pred_folder.to_ascii_lowercase();
+            let actual_leaf = actual_low.rsplit('/').next().unwrap_or(&actual_low);
+            let pred_leaf = pred_low.rsplit('/').next().unwrap_or(&pred_low);
+            let is_match = !pred_row.plan.needs_review
+                && (pred_low == actual_low
+                    || pred_low.starts_with(&format!("{actual_low}/"))
+                    || actual_low.starts_with(&format!("{pred_low}/"))
+                    || (!actual_leaf.is_empty() && actual_leaf == pred_leaf));
+
+            if pred_row.plan.needs_review {
+                review_files += 1;
+            } else {
+                confident_files += 1;
+                if is_match {
+                    confident_correct += 1;
+                }
+            }
+            if is_match {
+                correct_files += 1;
+            } else if mismatches.len() < 15 {
+                let source_label = match pred_row.plan.route_source {
+                    RouteSource::PersonalTrainer => "Learned",
+                    RouteSource::ModernBase => "Built-in",
+                    RouteSource::MediaExif => "Photo EXIF",
+                    RouteSource::MetadataRule => "File Type",
+                    RouteSource::ReviewFallback => "Needs Review",
+                }
+                .to_string();
+                mismatches.push(SortAccuracyMismatchView {
+                    rel_path: entry.rel_path.clone(),
+                    actual_folder: actual_folder.clone(),
+                    predicted_folder: pred_folder,
+                    confidence: pred_row.plan.confidence,
+                    source_label,
+                });
+            }
+
+            let slot = per_folder_counts
+                .entry(actual_folder)
+                .or_insert((0, 0, is_taught));
+            slot.0 += 1;
+            if is_match {
+                slot.1 += 1;
+            }
+        }
+
+        let mut per_folder: Vec<FolderAccuracyView> = per_folder_counts
+            .into_iter()
+            .map(|(folder, (total, corr, taught))| {
+                let desc = guard
+                    .personal()
+                    .folder_description(&folder)
+                    .unwrap_or("")
+                    .to_string();
+                FolderAccuracyView {
+                    folder,
+                    description: desc,
+                    taught,
+                    total_files: total,
+                    correct_files: corr,
+                    accuracy_pct: if total > 0 {
+                        (corr as f32 / total as f32) * 100.0
+                    } else {
+                        0.0
+                    },
+                }
+            })
+            .collect();
+        per_folder.sort_by(|a, b| {
+            b.taught
+                .cmp(&a.taught)
+                .then_with(|| b.total_files.cmp(&a.total_files))
+                .then_with(|| a.folder.cmp(&b.folder))
+        });
+        per_folder.truncate(16);
+
+        let overall_accuracy_pct = if evaluated_files > 0 {
+            (correct_files as f32 / evaluated_files as f32) * 100.0
+        } else {
+            0.0
+        };
+        let confident_accuracy_pct = if confident_files > 0 {
+            (confident_correct as f32 / confident_files as f32) * 100.0
+        } else {
+            0.0
+        };
+        let coverage_pct = if evaluated_files > 0 {
+            (confident_files as f32 / evaluated_files as f32) * 100.0
+        } else {
+            0.0
+        };
+        let avg_confidence_pct = if evaluated_files > 0 {
+            ((conf_sum / evaluated_files as f64) * 100.0) as f32
+        } else {
+            0.0
+        };
+
+        Ok(SortAccuracyReportView {
+            evaluated_files,
+            correct_files,
+            confident_files,
+            confident_correct,
+            review_files,
+            overall_accuracy_pct,
+            confident_accuracy_pct,
+            coverage_pct,
+            avg_confidence_pct,
+            per_folder,
+            mismatches,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
     pub fn propose_sort_plan(
         &self,
         subpath: &str,
@@ -3914,6 +4202,12 @@ impl SbupEngine {
             EngineCommand::ListTaughtFolders => EngineEvent::TaughtFoldersList {
                 folders: self.list_taught_folders(),
             },
+            EngineCommand::CheckSortAccuracy { subpath } => {
+                match self.check_sort_accuracy(&subpath) {
+                    Ok(rep) => EngineEvent::SortAccuracyReady(rep),
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
             EngineCommand::SummarizeFile { rel_path } => match self.summarize_file(&rel_path, 4) {
                 Ok(res) => EngineEvent::FileSummary {
                     rel_path: res.rel_path,
