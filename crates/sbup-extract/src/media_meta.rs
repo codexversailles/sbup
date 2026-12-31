@@ -579,34 +579,46 @@ impl MediaHeaderReader {
         let mut height = 0u32;
 
         if size_bytes > 0 && !is_sidecar_ext(&ext) {
-            if let Ok(file) = File::open(abs_path) {
-                if let Ok(ms) = MediaSource::seekable(file) {
-                    match ms.kind() {
-                        MediaKind::Image => {
-                            if let Ok(iter) = self.parser.parse_exif(ms) {
-                                let exif: Exif = iter.into();
-                                let (dt, mk, md, w, h) = extract_from_exif(&exif, max_year);
-                                if dt.is_some() {
-                                    embedded_dt = dt;
-                                    date_source = "exif".to_string();
+            let skip_corrupt_jpeg = if ext == "jpg" || ext == "jpeg" {
+                let mut hdr = [0u8; 2];
+                size_bytes < 16
+                    || File::open(abs_path)
+                        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut hdr))
+                        .is_err()
+                    || hdr != [0xFF, 0xD8]
+            } else {
+                false
+            };
+            if !skip_corrupt_jpeg {
+                if let Ok(file) = File::open(abs_path) {
+                    if let Ok(ms) = MediaSource::seekable(file) {
+                        match ms.kind() {
+                            MediaKind::Image => {
+                                if let Ok(iter) = self.parser.parse_exif(ms) {
+                                    let exif: Exif = iter.into();
+                                    let (dt, mk, md, w, h) = extract_from_exif(&exif, max_year);
+                                    if dt.is_some() {
+                                        embedded_dt = dt;
+                                        date_source = "exif".to_string();
+                                    }
+                                    make = mk;
+                                    model = md;
+                                    width = w;
+                                    height = h;
                                 }
-                                make = mk;
-                                model = md;
-                                width = w;
-                                height = h;
                             }
-                        }
-                        MediaKind::Track => {
-                            if let Ok(track) = self.parser.parse_track(ms) {
-                                let (dt, mk, md, w, h) = extract_from_track(&track, max_year);
-                                if dt.is_some() {
-                                    embedded_dt = dt;
-                                    date_source = "video_track".to_string();
+                            MediaKind::Track => {
+                                if let Ok(track) = self.parser.parse_track(ms) {
+                                    let (dt, mk, md, w, h) = extract_from_track(&track, max_year);
+                                    if dt.is_some() {
+                                        embedded_dt = dt;
+                                        date_source = "video_track".to_string();
+                                    }
+                                    make = mk;
+                                    model = md;
+                                    width = w;
+                                    height = h;
                                 }
-                                make = mk;
-                                model = md;
-                                width = w;
-                                height = h;
                             }
                         }
                     }

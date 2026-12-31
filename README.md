@@ -6,20 +6,20 @@ I wanted an app that can search inside my messy folders, catch duplicate files w
 
 No chatbot, no cloud subscription, no permanent delete button, and built to stay under `600 MB` of RAM on a regular 4-core laptop with no GPU.
 
-## Where Sbup Is Right Now (Sprint 4 Complete)
+## Where Sbup Is Right Now (Sprints 0 to 6 Complete)
 
-I am building Sbup in Agile sprints so every piece gets tested on real folders before adding the next layer.
+I built Sbup in Agile sprints so every piece got tested on real folders before adding the next layer.
 
 | Sprint | Milestone | Status |
 | :--- | :--- | :--- |
-| **Sprint 0** | Failure audit, v2 file/action contracts, 10-crate Rust workspace, pure-Rust 4,096-vocab tokenizer & text cleaner | **Done** (`100%` parity with Python golden vectors) |
+| **Sprint 0** | Failure audit, v2 file/action contracts, pure-Rust 4,096-vocab tokenizer & text cleaner | **Done** (`100%` parity with Python golden vectors) |
 | **Sprint 1** | Windows path firewall, hash-locked dry-run plans, one-click undo journal, fast hybrid document search, smart duplicate finder, CLI runner, 16-attack red-team suite | **Done** (`23 / 23` Rust tests, `0` warnings, `16 / 16` attacks blocked) |
-| **Sprint 2** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.26%` plain-text 8-type / `96.02%` confident auto-route / `95.71%` modern plain-text) |
+| **Sprint 2 + v2.1** | 8-category modern document sorter (`20,551` public archival + modern docs) + `<10 s` pure-Rust "Teach It My Folders" trainer + `<5 ms` learning from corrections & undos | **Done** (`29 / 29` Rust tests, `88.26%` plain-text 8-type / `96.02%` confident auto-route / `95.71%` modern plain-text) |
 | **Sprint 3** | WizTree-style 2-tier fast drive scan (no-admin 4-thread Win32 default + optional read-only `$MFT`/USN helper + smart auto-exclusions), hardened Office/PDF extractors, Windows built-in OCR with 2D `(x, y)` boxes & `BLAKE3` cache, zero-AI 3-to-5 sentence extractive summaries | **Done** (`39 / 39` Rust tests, `0` warnings, `58,751` files mapped in `0.998 s`, `0 MB` added OCR weights) |
-| **Sprint 3.5** | Zero-body non-document auto-categorizer, atomic app/game/mod/repo bundle protection (`--top-level-only`), header-only photographer & event EXIF date sorter (`nom-exif`, RAW+JPEG+`.xmp` lockstep pairing, SQLite header cache), and `192 KB` seek-sampled journal fingerprinting for `>32 MB` files | **Done** (`41 / 41` Rust tests, `0` warnings, `1,467` real EXIF photos clustered in `2.63 s` warm / `75.3 MB` RAM, `31` bundles / `25,316` internal files protected) |
-| **Sprint 4** | Pure-Rust multilingual Command Brain v2 (`2.68M` scratch 4L Slot-Pointer Decoder, `2.62 MB` INT8 `.safetensors`, byte-walk JSON FSM, English/Bisaya/Tagalog/Taglish, 12 tools incl. 2-step `find_and_move` & `propose_sort`, strict prompt airgap, `sbup-cli ask`) | **Done** (`45 / 45` Rust tests, `0` warnings, `93.33%` unseen 600-cmd exact / `99.06%` `propose_move` exact, `100%` valid JSON, `24 / 24` Rust-vs-Python parity, `45.3 ms` release `p50`) |
-| **Sprint 5** | Pure-Rust desktop window UI (`iced` / `eframe` over `sbup-api`, `<600 MB` RAM target) | Planned |
-| **Sprint 6** | Expanded 24+ attack red-team suite, polish, and portable Windows `.exe` release | Planned |
+| **Sprint 3.5** | Zero-body non-document auto-categorizer, atomic app/game/mod/repo bundle protection (`--top-level-only`), header-only photographer & event EXIF date sorter (`nom-exif`, RAW+JPEG+`.xmp` lockstep pairing, SQLite header cache), and seek-sampled journal fingerprinting for `>32 MB` files | **Done** (`41 / 41` Rust tests, `0` warnings, `1,467` real EXIF photos clustered in `2.63 s` warm / `75.3 MB` RAM, `31` bundles / `25,316` internal files protected) |
+| **Sprint 4 + 4.5** | Pure-Rust multilingual Command Brain v2 (`2.68M` scratch 4L Slot-Pointer Decoder, `2.62 MB` INT8 `.safetensors`, byte-walk JSON FSM, English/Bisaya/Tagalog/Taglish, 12 tools) + 12 P0-P1 stress-hardening fixes (250 MB ZIP-bomb `58.5 MB` RAM, 5k dedup `0.80 s`, 5k cold scan `12.39 s`) | **Done** (`50 / 50` Rust tests, `0` warnings, `93.33%` unseen 600-cmd exact / `99.06%` `propose_move` exact, `100%` valid JSON, `24 / 24` parity) |
+| **Sprint 5** | Devin-inspired chat-first desktop GUI (`crates/sbup-tauri` on `tauri 2.13.1` + `ui/` Vite/React/Tailwind v4 over `sbup-api`, zero preview mocks, non-intrusive `AppData` DB default, visual file-stack -> folder transfer cards, Session Timeline jump, live Workspace/Undo/Settings inspector) | **Done** (`sbup.exe` `15.83 MB`, `WINDOWS_GUI` subsystem, zero console window) |
+| **Sprint 6** | Named-pipe IPC frame/path firewall, atomic `manifest_locks` double-apply protection, P2 edge polish (`ALL CAPS`, explicit years, tag normalization, 21-ext executable refusal), **26-attack Red-Team v2** suite, and portable Windows `v0.1.0` release packaging (`scripts/package_release.ps1`) | **Done** (`53 / 53` Rust tests, `0` warnings, `26 / 26` attacks blocked, `sbup-v0.1.0-win64-portable.zip` `22.09 MB`) |
 
 ## What Works Today
 
@@ -42,14 +42,14 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
 
 ## Verified Numbers (Intel i5-1155G7, 4 Cores, No GPU, Windows 11)
 
-- **Workspace tests:** `45 / 45` passed (`0` compiler or Cargo warnings, `24 / 24` Rust-vs-Python Brain v2 golden parity cases, `16 / 16` Rust-vs-Python golden router parity cases, live `Windows.Media.Ocr` + `BLAKE3` cache, prompt-airgap, EXIF event clustering + RAW/sidecar lockstep + bundle protection, case-only rename + duplicate-tag guards, and `34 MB` seek-fingerprint TOCTOU tamper detection)
+- **Workspace tests:** `53 / 53` passed (`0` compiler or Cargo warnings, `26 / 26` automated Red-Team v2 security attacks blocked, `24 / 24` Rust-vs-Python Brain v2 golden parity cases, `16 / 16` Rust-vs-Python golden router parity cases, atomic concurrent double-apply race guard, named-pipe IPC frame/path firewall, live `Windows.Media.Ocr` + `BLAKE3` cache, prompt-airgap, EXIF event clustering + RAW/sidecar lockstep + bundle protection, and `36 MB` off-window seek-fingerprint TOCTOU tamper detection)
 - **Multilingual Command Brain v2 (`2.68M` scratch Slot-Pointer Decoder, `2.622 MB` INT8 `.safetensors`, 600 unseen commands over 662 disjoint unseen vocab words):**
   - Overall unseen exact match: `93.33%` (`98.67%` tool accuracy, `100.0%` schema-valid JSON, `best_val_loss = 0.01574`)
   - `propose_move` unseen exact match: `99.06%` (up from `40.15%` in Stage 5); `propose_sort`, `propose_undo`, `open_file`, `summarize_file`, `flag_dups`: `100.0%` each
   - Per-language unseen exact match: English `93.26%`, Bisaya/Cebuano `93.10%`, Tagalog `93.16%`, Taglish `94.12%`
   - Pure-Rust release inference (`AVX2+FMA` runtime dispatch + zero-alloc KV-cache + byte-walk FSM): `45.30 ms` median (`26.19 ms` min, `69.48 ms` max; `4.0x` faster than PyTorch `180.82 ms`), `51.7 MB` peak CLI RAM (`<600 MB` budget), `24 / 24` exact Rust-vs-Python parity
-- **Red-team security checks blocked:** `16 / 16` (`100%`, including a live Windows `mklink /J` junction escape and zero unapproved file moves)
-- **Release binaries:** `sbup-cli.exe` (`8.11 MB`), optional read-only `sbup-mft-helper.exe` (`0.40 MB`)
+- **Red-team security checks blocked:** `26 / 26` (`100%`, including live Windows `mklink /J` junction escape, OCR & 2-step prompt airgap, 21-extension executable open block, named-pipe IPC frame/path firewall, atomic bundle guard, 250 MB DOCX ZIP-bomb cap, 36 MB off-window TOCTOU, concurrent double-apply race, and zero unapproved file moves)
+- **Portable Windows release binaries (`dist/sbup-portable-win64/` / `sbup-v0.1.0-win64-portable.zip` `22.09 MB`):** `sbup.exe` (`15.83 MB`, Tauri 2 `WINDOWS_GUI` desktop app), `sbup-cli.exe` (`8.09 MB`), optional read-only `sbup-mft-helper.exe` (`0.39 MB`)
 - **Large messy mixed-folder stress test (`51,879` real files / `69.06 GB`, read-only `--app-data-db`):**
   - `drive-map` (no-admin 4-thread Win32): `989.0 ms` (`57.3 MB` peak RAM)
   - Cold `scan` + `86` OCR pages: `58.86 s` (`429.1 MB` peak RAM, `61.8 MB` SQLite DB); warm re-scan `2.21 s` (`75.8 MB` peak RAM)
@@ -76,11 +76,14 @@ I am building Sbup in Agile sprints so every piece gets tested on real folders b
   - Apply + 1-click undo (`100%` SHA-256 parity): `23.79 ms` / `14.11 ms`
   - SQLite index size: `1,060 KB`
 
-## Quick Start (Build & Try Safely)
+## Quick Start (Desktop App, Portable Bundle & CLI)
+
+Build and package the portable Windows bundle (creates `dist\sbup-portable-win64\sbup.exe`, `sbup-cli.exe`, `sbup-mft-helper.exe`, `models\`, and `SHA256SUMS.txt`):
 
 ```powershell
 cargo test --workspace
-cargo build --release --bin sbup-cli --bin sbup-mft-helper
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
+.\dist\sbup-portable-win64\sbup.exe
 ```
 
 Run the self-contained 400-file throwaway benchmark (cleans up its own temp folder):

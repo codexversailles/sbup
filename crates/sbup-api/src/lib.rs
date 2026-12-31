@@ -83,24 +83,120 @@ pub struct SearchHitView {
     pub score: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortModeDto {
+    DocsOnly,
+    Photos,
+    NonDocs,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveFolderView {
+    pub rel_path: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub excluded_files: usize,
+    pub is_bundle: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortRowView {
+    pub old_path: String,
+    pub proposed_path: String,
+    pub confidence: f32,
+    pub source_label: String,
+    pub needs_review: bool,
+    pub review_reason: String,
+    pub iso_date: Option<String>,
+    pub base_category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DedupClusterView {
+    pub keep_path: String,
+    pub duplicate_paths: Vec<String>,
+    pub reason: String,
+    pub similarity: f32,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalTxView {
+    pub tx_id: String,
+    pub manifest_id: String,
+    pub timestamp: String,
+    pub status: String,
+    pub op_count: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStatusView {
+    pub root: Option<String>,
+    pub indexed_files: usize,
+    pub db_size_bytes: u64,
+    pub has_brain: bool,
+    pub has_base_router: bool,
+    pub personal_folder_count: usize,
+    pub turbo_helper_available: bool,
+    pub use_app_data_db: bool,
+    pub prefs: UiPrefs,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EngineCommand {
+    OpenWorkspace {
+        root: String,
+        use_app_data_db: bool,
+        use_turbo_ntfs: bool,
+    },
+    GetWorkspaceStatus,
     ScanRoot { root: String, use_turbo_ntfs: bool },
+    GetDriveMap { subpath: String, use_turbo_ntfs: bool },
     Search(SearchQuery),
     ParseCommand { text: String },
+    ExecuteCommandPreview { text: String },
     ProposeSort { subpath: String },
+    RunExtendedSort {
+        subpath: String,
+        mode: SortModeDto,
+        keep_original_names: bool,
+        top_level_only: bool,
+        group_events: bool,
+        event_gap_hours: u32,
+        split_raw: bool,
+        by_camera: bool,
+    },
     ProposeDedup { subpath: String },
+    ScanDuplicates { subpath: String },
     SummarizeFile { rel_path: String },
     TrainPersonalFolders { root: String },
     RecordFeedback { rel_path: String, chosen_folder: String },
     ApplyManifest { manifest_id: String, expected_sha256: String },
     UndoTransaction { tx_id: String },
+    ListJournal { limit: usize },
+    OpenFile { rel_path: String },
+    RevealInExplorer { rel_path: String },
     UpdatePrefs(UiPrefs),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EngineEvent {
+    WorkspaceStatus(WorkspaceStatusView),
     ScanProgress { files_seen: usize, mode: String, elapsed_ms: f64 },
+    DriveMapReady {
+        scan_mode: String,
+        total_files: usize,
+        total_bytes: u64,
+        excluded_files: usize,
+        excluded_bytes: u64,
+        doc_files: usize,
+        folders: Vec<DriveFolderView>,
+        elapsed_ms: f64,
+        fallback_note: Option<String>,
+    },
     SearchResults { query: String, hits: Vec<SearchHitView>, elapsed_ms: f64 },
     CommandParsed {
         plan: ActionPlanV2,
@@ -109,11 +205,44 @@ pub enum EngineEvent {
         resolved_path: Option<String>,
         manifest: Option<DryRunManifestV2>,
     },
+    CommandPreviewReady {
+        plan: ActionPlanV2,
+        confidence: f32,
+        backend: String,
+        parse_ms: f64,
+        resolved_path: Option<String>,
+        manifest: Option<DryRunManifestV2>,
+        search_hits: Vec<SearchHitView>,
+        summary_sentences: Vec<String>,
+        dedup_clusters: Option<usize>,
+        undo_tx_id: Option<String>,
+        note: Option<String>,
+        disambiguation_files: Vec<String>,
+        disambiguation_folders: Vec<String>,
+    },
     SortPreview { decisions: Vec<RoutePlanV2>, manifest: Option<DryRunManifestV2> },
+    ExtendedSortPreview {
+        rows: Vec<SortRowView>,
+        manifest: Option<DryRunManifestV2>,
+        auto_routed_count: usize,
+        personal_routed_count: usize,
+        review_count: usize,
+        unchanged_in_place_count: usize,
+        protected_bundle_count: usize,
+        protected_bundle_files: usize,
+    },
+    DedupPreviewReady {
+        clusters: Vec<DedupClusterView>,
+        template_siblings_blocked: usize,
+        reclaimable_bytes: u64,
+        manifest: Option<DryRunManifestV2>,
+    },
     FileSummary { rel_path: String, sentences: Vec<String> },
     ManifestApplied { tx_id: String, op_count: usize, elapsed_ms: f64 },
     TransactionUndone { tx_id: String, restored_count: usize, elapsed_ms: f64 },
     PersonalTrainerReady { folder_count: usize, file_count: usize, elapsed_ms: f64 },
+    JournalHistory { entries: Vec<JournalTxView> },
+    FileOpened { rel_path: String, revealed: bool },
     Error(String),
 }
 

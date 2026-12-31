@@ -186,4 +186,9 @@ CREATE TABLE IF NOT EXISTS tx_created_dirs (
     PRIMARY KEY (tx_id, dir_rel_path)
 );
 
+CREATE TABLE IF NOT EXISTS manifest_locks (
+    manifest_id TEXT PRIMARY KEY,
+    claimed_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_undo_tx ON undo_journal(tx_id, seq_no);

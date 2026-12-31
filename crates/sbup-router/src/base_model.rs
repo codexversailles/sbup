@@ -47,8 +47,13 @@ pub fn parse_base_category(name: &str) -> BaseCategory {
 }
 
 pub fn discover_default_router_v2_dir() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut candidates = vec![manifest_dir.join("../../models/router_v2")];
+    if let Ok(env_dir) = std::env::var("SBUP_ROUTER_V2_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("tfidf_v2.safetensors").is_file() && p.join("tfidf_v2_vocab.json").is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             candidates.push(exe_dir.join("models/router_v2"));
@@ -58,6 +63,8 @@ pub fn discover_default_router_v2_dir() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("models/router_v2"));
     }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("../../models/router_v2"));
     for cand in candidates {
         if cand.join("tfidf_v2.safetensors").is_file() && cand.join("tfidf_v2_vocab.json").is_file()
         {

@@ -1,0 +1,20 @@
+[package]
+name = "sbup-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sbup"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { workspace = true, features = [] }
+
+[dependencies]
+rfd.workspace = true
+sbup-api = { path = "../sbup-api" }
+sbup-engine = { path = "../sbup-engine" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { workspace = true, features = [] }

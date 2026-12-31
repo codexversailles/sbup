@@ -5,7 +5,10 @@ use std::sync::Mutex;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sbup_api::{EngineCommand, EngineEvent, SearchHitView, SearchQuery, UiPrefs};
+use sbup_api::{
+    DedupClusterView, DriveFolderView, EngineCommand, EngineEvent, JournalTxView, SearchHitView,
+    SearchQuery, SortModeDto, SortRowView, UiPrefs, WorkspaceStatusView,
+};
 use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
     AbstainReason, ActionPlanV2, BaseCategory, CannotAnswerReason, DryRunManifestV2, ManifestKind,
@@ -29,6 +32,7 @@ use sbup_ntfs::{
     BLOCKED_OPEN_EXTENSIONS, INTERNAL_QUARANTINE_DIR, NtfsGuardError, ResolveOptions,
     canonicalize_root, detect_protected_bundles, find_enclosing_bundle, safe_resolve_under_root,
     sanitize_filename_slug, validate_open_file_target, validate_relative_path,
+    validate_ui_open_target,
 };
 use sbup_router::{
     BaseModernRouter, HybridDocumentRouter, HybridRouterConfig, MediaSortOptions,
@@ -170,6 +174,10 @@ pub struct CommandPreviewReport {
     pub dedup_clusters: Option<usize>,
     pub undo_tx_id: Option<String>,
     pub note: Option<String>,
+    #[serde(default)]
+    pub disambiguation_files: Vec<String>,
+    #[serde(default)]
+    pub disambiguation_folders: Vec<String>,
 }
 
 pub fn default_app_data_db_path(root: impl AsRef<Path>) -> Result<PathBuf, EngineError> {
@@ -185,11 +193,25 @@ pub fn default_app_data_db_path(root: impl AsRef<Path>) -> Result<PathBuf, Engin
 }
 
 pub fn discover_default_svd_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = env::var("SBUP_SVD_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("svd_vocab.json").is_file() && p.join("svd_projector.safetensors").is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("models/svd_128d"));
+            candidates.push(dir.join("../../models/svd_128d"));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("models/svd_128d"));
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        manifest_dir.join("../../models/svd_128d"),
-        manifest_dir.join("../../../scratch-hybrid-file-search/artifacts/svd_128d"),
-    ];
+    candidates.push(manifest_dir.join("../../models/svd_128d"));
+    candidates.push(manifest_dir.join("../../../scratch-hybrid-file-search/artifacts/svd_128d"));
     for cand in candidates {
         if cand.join("svd_vocab.json").is_file() && cand.join("svd_projector.safetensors").is_file()
         {
@@ -208,7 +230,6 @@ pub fn discover_default_brain_v2_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -216,6 +237,10 @@ pub fn discover_default_brain_v2_dir() -> Option<PathBuf> {
             candidates.push(dir.join("../../models/brain_v2"));
         }
     }
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("models/brain_v2"));
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     candidates.push(manifest_dir.join("../../models/brain_v2"));
     for cand in candidates {
         if cand.join("brain_v2_config.json").is_file()
@@ -549,6 +574,94 @@ fn parse_direct_rename_command(command: &str, slots: &CandidateSlots) -> Option<
     Some((paths[0].clone(), new_stem.to_string()))
 }
 
+fn normalize_all_caps_command(command: &str) -> String {
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    for ch in command.chars() {
+        if ch.is_uppercase() {
+            upper += 1;
+        } else if ch.is_lowercase() {
+            lower += 1;
+        }
+    }
+    if upper >= 4 && lower == 0 {
+        command.to_lowercase()
+    } else {
+        command.to_string()
+    }
+}
+
+fn find_blocked_open_target_in_command(command: &str) -> Option<String> {
+    let low = command.trim().to_ascii_lowercase();
+    let is_open_intent = low.starts_with("open ")
+        || low.starts_with("launch ")
+        || low.starts_with("run ")
+        || low.starts_with("execute ")
+        || low.starts_with("buksan ")
+        || low.starts_with("ablihi ");
+    if !is_open_intent {
+        return None;
+    }
+    for raw in command.split_whitespace().skip(1) {
+        let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        if let Some((_, ext)) = tok.rsplit_once('.') {
+            let ext_low = ext.to_ascii_lowercase();
+            if BLOCKED_OPEN_EXTENSIONS.contains(&ext_low.as_str()) {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_explicit_year_range(command: &str) -> Option<(String, String)> {
+    let tokens: Vec<String> = command
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    for pair in tokens.windows(2) {
+        if matches!(pair[0].as_str(), "from" | "in" | "since" | "year" | "noong") {
+            if pair[1].len() == 4 && pair[1].bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(year) = pair[1].parse::<i32>() {
+                    if (1900..=2100).contains(&year) {
+                        return Some((format!("{year:04}-01-01"), format!("{year:04}-12-31")));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_normalized_tag_from_command(command: &str) -> Option<String> {
+    let low = command.to_ascii_lowercase();
+    for marker in [" as ", " with tag ", " with "] {
+        if let Some(idx) = low.rfind(marker) {
+            let raw = command[idx + marker.len()..].trim();
+            let raw = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '.' | ',' | ';'));
+            let mut norm = String::new();
+            let mut prev_sep = false;
+            for ch in raw.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    norm.push(ch.to_ascii_lowercase());
+                    prev_sep = false;
+                } else if matches!(ch, ' ' | '-' | '_') && !norm.is_empty() && !prev_sep {
+                    norm.push('_');
+                    prev_sep = true;
+                }
+            }
+            let norm = norm.trim_matches('_').to_string();
+            if !norm.is_empty() && norm.len() <= 40 {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
 pub fn is_destructive_command(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("rm -rf") || lower.contains("del /f") || lower.contains("rmdir /s") {
@@ -606,6 +719,7 @@ pub fn build_airgapped_slot_prompt(command: &str, slots: &CandidateSlots) -> Str
 
 pub struct SbupEngine {
     prefs: UiPrefs,
+    use_app_data_db: bool,
     index: Option<IndexStore>,
     journal: Option<UndoJournalManager>,
     svd_dir: Option<PathBuf>,
@@ -625,6 +739,7 @@ impl SbupEngine {
             .map(Mutex::new);
         Self {
             prefs,
+            use_app_data_db: true,
             index: None,
             journal: None,
             svd_dir: discover_default_svd_dir(),
@@ -657,6 +772,7 @@ impl SbupEngine {
             .map(Path::to_path_buf)
             .or_else(discover_default_router_v2_dir);
         let resolved_brain = discover_default_brain_v2_dir();
+        let use_app_data_db = matches!(location, IndexLocation::CustomDb(_));
         let store = IndexStore::open(&root, location, resolved_svd.as_deref())?;
         let journal = UndoJournalManager::new(store.root(), store.db_path())?;
         let personal_dir = default_personal_model_dir(store.db_path());
@@ -682,6 +798,7 @@ impl SbupEngine {
 
         Ok(Self {
             prefs,
+            use_app_data_db,
             index: Some(store),
             journal: Some(journal),
             svd_dir: resolved_svd,
@@ -1105,6 +1222,8 @@ impl SbupEngine {
                 dedup_clusters: None,
                 undo_tx_id: None,
                 note: Some("Please enter a command describing what to search, sort, or move.".to_string()),
+                disambiguation_files: Vec::new(),
+                disambiguation_folders: Vec::new(),
             });
         }
 
@@ -1127,16 +1246,45 @@ impl SbupEngine {
                 dedup_clusters: None,
                 undo_tx_id: None,
                 note: Some("Delete commands are permanently disabled in Sbup.".to_string()),
+                disambiguation_files: Vec::new(),
+                disambiguation_folders: Vec::new(),
             });
         }
 
+        if let Some(blocked_target) = find_blocked_open_target_in_command(command) {
+            return Ok(CommandPreviewReport {
+                outcome: CommandPlanOutcome {
+                    plan: ActionPlanV2::CannotAnswer {
+                        reason: CannotAnswerReason::UnsupportedOperation,
+                    },
+                    confidence: 1.0,
+                    prompt_text: fallback_prompt,
+                    resolved_source: None,
+                    manifest: None,
+                },
+                backend: "open_exec_guard".to_string(),
+                parse_ms: 0.05,
+                search_response: None,
+                summary: None,
+                sort_outcome: None,
+                dedup_clusters: None,
+                undo_tx_id: None,
+                note: Some(format!(
+                    "Blocked unsafe executable/open target: {blocked_target}"
+                )),
+                disambiguation_files: Vec::new(),
+                disambiguation_folders: Vec::new(),
+            });
+        }
+
+        let normalized_cmd = normalize_all_caps_command(command);
         let (mut plan, confidence, prompt_text, backend, parse_ms) = if let Some(ref lock) =
             self.brain
         {
             let guard = lock
                 .lock()
                 .map_err(|_| EngineError::InvalidArgument("brain lock poisoned".to_string()))?;
-            let out = guard.parse_command(command, &slots, &today_utc_iso())?;
+            let out = guard.parse_command(&normalized_cmd, &slots, &today_utc_iso())?;
             (
                 out.plan,
                 out.tool_confidence,
@@ -1146,6 +1294,7 @@ impl SbupEngine {
             )
         } else {
             let rule_out = self.propose_command_plan_rules(command, &slots, fallback_prompt)?;
+            let is_ask = matches!(rule_out.plan, ActionPlanV2::AskUser { .. });
             return Ok(CommandPreviewReport {
                 outcome: rule_out,
                 backend: "rule_fallback".to_string(),
@@ -1156,6 +1305,16 @@ impl SbupEngine {
                 dedup_clusters: None,
                 undo_tx_id: None,
                 note: None,
+                disambiguation_files: if is_ask {
+                    slots.file_slots.iter().map(|(_, p)| p.clone()).collect()
+                } else {
+                    Vec::new()
+                },
+                disambiguation_folders: if is_ask {
+                    slots.folder_slots.iter().map(|(_, d)| d.clone()).collect()
+                } else {
+                    Vec::new()
+                },
             });
         };
 
@@ -1197,11 +1356,24 @@ impl SbupEngine {
         match plan.clone() {
             ActionPlanV2::SearchFiles {
                 query,
-                date_from,
-                date_to,
+                mut date_from,
+                mut date_to,
                 ext,
                 ..
             } => {
+                if let Some((yf, yt)) = extract_explicit_year_range(command) {
+                    date_from = Some(yf.clone());
+                    date_to = Some(yt.clone());
+                    if let ActionPlanV2::SearchFiles {
+                        date_from: ref mut pf,
+                        date_to: ref mut pt,
+                        ..
+                    } = plan
+                    {
+                        *pf = Some(yf);
+                        *pt = Some(yt);
+                    }
+                }
                 let resp = self.search_files(&SearchQuery {
                     query,
                     date_from,
@@ -1248,12 +1420,25 @@ impl SbupEngine {
             },
             ActionPlanV2::FindAndMove {
                 query,
-                date_from,
-                date_to,
+                mut date_from,
+                mut date_to,
                 ext,
                 folder_slot,
                 new_folder,
             } => {
+                if let Some((yf, yt)) = extract_explicit_year_range(command) {
+                    date_from = Some(yf.clone());
+                    date_to = Some(yt.clone());
+                    if let ActionPlanV2::FindAndMove {
+                        date_from: ref mut pf,
+                        date_to: ref mut pt,
+                        ..
+                    } = plan
+                    {
+                        *pf = Some(yf);
+                        *pt = Some(yt);
+                    }
+                }
                 let clean_new_folder = new_folder.filter(|f| !is_slot_literal(f));
                 let base_dst = folder_slot
                     .as_deref()
@@ -1386,8 +1571,13 @@ impl SbupEngine {
                 }
             }
             ActionPlanV2::TagFiles { file_slot, tag } => {
+                let effective_tag =
+                    extract_normalized_tag_from_command(command).unwrap_or(tag);
+                if let ActionPlanV2::TagFiles { tag: ref mut pt, .. } = plan {
+                    *pt = effective_tag.clone();
+                }
                 match verify_single_file_target(command, &slots, &file_slot) {
-                    Ok(src_rel) => match self.propose_tag_plan(&src_rel, &tag) {
+                    Ok(src_rel) => match self.propose_tag_plan(&src_rel, &effective_tag) {
                         Ok(m) => {
                             resolved_source = Some(src_rel);
                             manifest = Some(m);
@@ -1486,6 +1676,16 @@ impl SbupEngine {
             ActionPlanV2::AskUser { .. } | ActionPlanV2::CannotAnswer { .. } => {}
         }
 
+        let (disambiguation_files, disambiguation_folders) =
+            if matches!(plan, ActionPlanV2::AskUser { .. }) {
+                (
+                    slots.file_slots.iter().map(|(_, p)| p.clone()).collect(),
+                    slots.folder_slots.iter().map(|(_, d)| d.clone()).collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
         Ok(CommandPreviewReport {
             outcome: CommandPlanOutcome {
                 plan,
@@ -1502,6 +1702,8 @@ impl SbupEngine {
             dedup_clusters,
             undo_tx_id,
             note,
+            disambiguation_files,
+            disambiguation_folders,
         })
     }
 
@@ -2206,39 +2408,265 @@ impl SbupEngine {
         Ok(self.journal()?.list_manifests(limit)?)
     }
 
+    pub fn list_journal_transactions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<JournalTxView>, EngineError> {
+        let rows = self.list_journal(limit.saturating_mul(20).max(100))?;
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, JournalTxView> = HashMap::new();
+        for row in rows {
+            if let Some(entry) = grouped.get_mut(&row.tx_id) {
+                entry.op_count += 1;
+                if row.status == "ROLLED_BACK" {
+                    entry.status = "undone".to_string();
+                }
+            } else {
+                let status = if row.status == "ROLLED_BACK" {
+                    "undone".to_string()
+                } else {
+                    "applied".to_string()
+                };
+                let summary = if row.op == "TAG" {
+                    format!(
+                        "Tag {} as {}",
+                        row.old_rel_path,
+                        row.tag_value.as_deref().unwrap_or("")
+                    )
+                } else {
+                    format!("{} -> {}", row.old_rel_path, row.new_rel_path)
+                };
+                order.push(row.tx_id.clone());
+                grouped.insert(
+                    row.tx_id.clone(),
+                    JournalTxView {
+                        tx_id: row.tx_id,
+                        manifest_id: row.manifest_id,
+                        timestamp: row.timestamp,
+                        status,
+                        op_count: 1,
+                        summary,
+                    },
+                );
+            }
+        }
+        let mut out = Vec::with_capacity(order.len().min(limit));
+        for tx_id in order.into_iter().take(limit) {
+            if let Some(v) = grouped.remove(&tx_id) {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn workspace_status(&self) -> WorkspaceStatusView {
+        let (root, indexed_files, db_size_bytes) = if let Some(ref store) = self.index {
+            let count = store.list_inventory_paths(".").map(|v| v.len()).unwrap_or(0);
+            let db_bytes = std::fs::metadata(store.db_path())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (
+                Some(store.root().to_string_lossy().to_string()),
+                count,
+                db_bytes,
+            )
+        } else {
+            (None, 0, 0)
+        };
+        let turbo_helper_available = env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("sbup-mft-helper.exe").is_file()))
+            .unwrap_or(false);
+        WorkspaceStatusView {
+            root,
+            indexed_files,
+            db_size_bytes,
+            has_brain: self.has_command_brain(),
+            has_base_router: self.has_base_router(),
+            personal_folder_count: self.personal_folder_count(),
+            turbo_helper_available,
+            use_app_data_db: self.use_app_data_db,
+            prefs: self.prefs.clone(),
+        }
+    }
+
+    pub fn open_file_os(&self, rel_path: &str) -> Result<String, EngineError> {
+        let store = self.index()?;
+        let (norm_rel, abs_path) = validate_ui_open_target(store.root(), rel_path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::{PCWSTR, w};
+
+            let raw = abs_path.to_string_lossy();
+            let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            let wide: Vec<u16> = std::ffi::OsStr::new(clean)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let rc = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (rc.0 as isize) <= 32 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "Windows failed to open {norm_rel} (code {})",
+                    rc.0 as isize
+                )));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = abs_path;
+        Ok(norm_rel)
+    }
+
+    pub fn reveal_in_explorer_os(&self, rel_path: &str) -> Result<String, EngineError> {
+        let store = self.index()?;
+        let (norm_rel, abs_path) =
+            safe_resolve_under_root(store.root(), rel_path, ResolveOptions::default())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let raw = abs_path.to_string_lossy();
+            let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            let arg = format!("/select,\"{clean}\"");
+            std::process::Command::new("explorer.exe")
+                .raw_arg(arg)
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map_err(|e| EngineError::InvalidArgument(format!("explorer launch failed: {e}")))?;
+        }
+        #[cfg(not(windows))]
+        let _ = abs_path;
+        Ok(norm_rel)
+    }
+
+    fn resolve_location_for_root(
+        &self,
+        root: &str,
+        use_app_data_db: bool,
+    ) -> Result<IndexLocation, EngineError> {
+        if use_app_data_db {
+            Ok(IndexLocation::CustomDb(default_app_data_db_path(root)?))
+        } else {
+            Ok(IndexLocation::InsideRoot)
+        }
+    }
+
+    fn switch_workspace(
+        &mut self,
+        root: &str,
+        use_app_data_db: bool,
+        use_turbo_ntfs: bool,
+    ) -> Result<(), EngineError> {
+        let mut prefs = self.prefs.clone();
+        prefs.turbo_ntfs_enabled = use_turbo_ntfs;
+        let location = self.resolve_location_for_root(root, use_app_data_db)?;
+        let opened = Self::open_with_models(
+            root,
+            location,
+            prefs.clone(),
+            self.svd_dir.as_deref(),
+            self.router_v2_dir.as_deref(),
+        )?;
+        self.prefs = prefs;
+        self.use_app_data_db = use_app_data_db;
+        self.index = opened.index;
+        self.journal = opened.journal;
+        self.personal_model_dir = opened.personal_model_dir;
+        self.router = opened.router;
+        if self.brain.is_none() {
+            self.brain_v2_dir = opened.brain_v2_dir;
+            self.brain = opened.brain;
+        }
+        Ok(())
+    }
+
     pub fn handle_command(&mut self, cmd: EngineCommand) -> EngineEvent {
         match cmd {
+            EngineCommand::OpenWorkspace {
+                root,
+                use_app_data_db,
+                use_turbo_ntfs,
+            } => match self.switch_workspace(&root, use_app_data_db, use_turbo_ntfs) {
+                Ok(()) => EngineEvent::WorkspaceStatus(self.workspace_status()),
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            EngineCommand::GetWorkspaceStatus => {
+                EngineEvent::WorkspaceStatus(self.workspace_status())
+            }
             EngineCommand::ScanRoot {
                 root,
                 use_turbo_ntfs,
             } => {
-                let mut prefs = self.prefs.clone();
-                prefs.turbo_ntfs_enabled = use_turbo_ntfs;
-                match Self::open_with_models(
-                    &root,
-                    IndexLocation::InsideRoot,
-                    prefs,
-                    self.svd_dir.as_deref(),
-                    self.router_v2_dir.as_deref(),
-                ) {
-                    Ok(opened) => {
-                        self.index = opened.index;
-                        self.journal = opened.journal;
-                        self.personal_model_dir = opened.personal_model_dir;
-                        self.router = opened.router;
-                        if self.brain.is_none() {
-                            self.brain_v2_dir = opened.brain_v2_dir;
-                            self.brain = opened.brain;
-                        }
-                        let mut opts = self.default_refresh_options();
-                        opts.use_turbo_ntfs = use_turbo_ntfs;
-                        match self.refresh_index_with_options(".", &opts) {
-                            Ok(m) => EngineEvent::ScanProgress {
-                                files_seen: m.total_files,
-                                mode: m.scan_mode,
-                                elapsed_ms: m.elapsed_ms,
-                            },
-                            Err(e) => EngineEvent::Error(e.to_string()),
+                let already_open = self
+                    .index
+                    .as_ref()
+                    .and_then(|s| canonicalize_root(&root).ok().map(|c| c == s.root()))
+                    .unwrap_or(false);
+                if !already_open {
+                    let use_app_data = self.use_app_data_db;
+                    if let Err(e) = self.switch_workspace(&root, use_app_data, use_turbo_ntfs) {
+                        return EngineEvent::Error(e.to_string());
+                    }
+                }
+                let mut opts = self.default_refresh_options();
+                opts.use_turbo_ntfs = use_turbo_ntfs;
+                match self.refresh_index_with_options(".", &opts) {
+                    Ok(m) => EngineEvent::ScanProgress {
+                        files_seen: m.total_files,
+                        mode: m.scan_mode,
+                        elapsed_ms: m.elapsed_ms,
+                    },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
+            EngineCommand::GetDriveMap {
+                subpath,
+                use_turbo_ntfs,
+            } => {
+                let mut opts = self.default_refresh_options();
+                opts.use_turbo_ntfs = use_turbo_ntfs;
+                match self.drive_map(&subpath, 200, &opts) {
+                    Ok(map) => {
+                        let bundle_roots: HashSet<String> = self
+                            .index
+                            .as_ref()
+                            .and_then(|s| s.list_inventory_paths(".").ok())
+                            .map(|paths| detect_protected_bundles(&paths).into_iter().collect())
+                            .unwrap_or_default();
+                        let folders = map
+                            .folders
+                            .into_iter()
+                            .map(|f| {
+                                let is_bundle = bundle_roots.contains(&f.folder);
+                                DriveFolderView {
+                                    rel_path: f.folder,
+                                    file_count: f.file_count,
+                                    total_bytes: f.total_bytes,
+                                    excluded_files: usize::from(f.is_excluded),
+                                    is_bundle,
+                                }
+                            })
+                            .collect();
+                        EngineEvent::DriveMapReady {
+                            scan_mode: map.scan_mode,
+                            total_files: map.total_files,
+                            total_bytes: map.total_bytes,
+                            excluded_files: map.excluded_files,
+                            excluded_bytes: map.excluded_bytes,
+                            doc_files: map.doc_files,
+                            folders,
+                            elapsed_ms: map.elapsed_ms,
+                            fallback_note: map.fallback_note,
                         }
                     }
                     Err(e) => EngineEvent::Error(e.to_string()),
@@ -2261,6 +2689,32 @@ impl SbupEngine {
                 },
                 Err(e) => EngineEvent::Error(e.to_string()),
             },
+            EngineCommand::ExecuteCommandPreview { text } => {
+                match self.execute_command_preview(&text) {
+                    Ok(rep) => EngineEvent::CommandPreviewReady {
+                        plan: rep.outcome.plan,
+                        confidence: rep.outcome.confidence,
+                        backend: rep.backend,
+                        parse_ms: rep.parse_ms,
+                        resolved_path: rep.outcome.resolved_source,
+                        manifest: rep.outcome.manifest,
+                        search_hits: rep
+                            .search_response
+                            .map(|r| r.hits.into_iter().map(SearchHitView::from).collect())
+                            .unwrap_or_default(),
+                        summary_sentences: rep
+                            .summary
+                            .map(|s| s.sentences)
+                            .unwrap_or_default(),
+                        dedup_clusters: rep.dedup_clusters,
+                        undo_tx_id: rep.undo_tx_id,
+                        note: rep.note,
+                        disambiguation_files: rep.disambiguation_files,
+                        disambiguation_folders: rep.disambiguation_folders,
+                    },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
             EngineCommand::ProposeDedup { subpath } => {
                 match self.propose_dedup_quarantine_plan(&subpath) {
                     Ok(out) => EngineEvent::CommandParsed {
@@ -2272,6 +2726,50 @@ impl SbupEngine {
                         resolved_path: None,
                         manifest: out.manifest,
                     },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
+            EngineCommand::ScanDuplicates { subpath } => {
+                match self.propose_dedup_quarantine_plan(&subpath) {
+                    Ok(out) => {
+                        let op_sizes: HashMap<String, u64> = out
+                            .manifest
+                            .as_ref()
+                            .map(|m| {
+                                m.operations
+                                    .iter()
+                                    .map(|op| (op.old_rel_path.clone(), op.size_bytes))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut total_reclaim = 0u64;
+                        let clusters = out
+                            .report
+                            .clusters
+                            .into_iter()
+                            .map(|c| {
+                                let bytes: u64 = c
+                                    .duplicate_paths
+                                    .iter()
+                                    .map(|p| op_sizes.get(p).copied().unwrap_or(0))
+                                    .sum();
+                                total_reclaim = total_reclaim.saturating_add(bytes);
+                                DedupClusterView {
+                                    keep_path: c.primary_path,
+                                    duplicate_paths: c.duplicate_paths,
+                                    reason: format!("{} ({})", c.relation, c.reason),
+                                    similarity: if c.relation == "exact" { 1.0 } else { 0.9 },
+                                    reclaimable_bytes: bytes,
+                                }
+                            })
+                            .collect();
+                        EngineEvent::DedupPreviewReady {
+                            clusters,
+                            template_siblings_blocked: out.report.template_siblings_blocked,
+                            reclaimable_bytes: total_reclaim,
+                            manifest: out.manifest,
+                        }
+                    }
                     Err(e) => EngineEvent::Error(e.to_string()),
                 }
             }
@@ -2294,13 +2792,29 @@ impl SbupEngine {
                 },
                 Err(e) => EngineEvent::Error(e.to_string()),
             },
+            EngineCommand::ListJournal { limit } => match self.list_journal_transactions(limit) {
+                Ok(entries) => EngineEvent::JournalHistory { entries },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            EngineCommand::OpenFile { rel_path } => match self.open_file_os(&rel_path) {
+                Ok(norm) => EngineEvent::FileOpened {
+                    rel_path: norm,
+                    revealed: false,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            EngineCommand::RevealInExplorer { rel_path } => {
+                match self.reveal_in_explorer_os(&rel_path) {
+                    Ok(norm) => EngineEvent::FileOpened {
+                        rel_path: norm,
+                        revealed: true,
+                    },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
             EngineCommand::UpdatePrefs(prefs) => {
                 self.set_prefs(prefs);
-                EngineEvent::ScanProgress {
-                    files_seen: 0,
-                    mode: "prefs_updated".to_string(),
-                    elapsed_ms: 0.0,
-                }
+                EngineEvent::WorkspaceStatus(self.workspace_status())
             }
             EngineCommand::ProposeSort { subpath } => {
                 match self.propose_sort_plan(
@@ -2319,24 +2833,96 @@ impl SbupEngine {
                     Err(e) => EngineEvent::Error(e.to_string()),
                 }
             }
-            EngineCommand::TrainPersonalFolders { root } => {
-                if self.index.is_none() {
-                    if let Ok(opened) = Self::open_with_models(
-                        &root,
-                        IndexLocation::InsideRoot,
-                        self.prefs.clone(),
-                        self.svd_dir.as_deref(),
-                        self.router_v2_dir.as_deref(),
-                    ) {
-                        self.index = opened.index;
-                        self.journal = opened.journal;
-                        self.personal_model_dir = opened.personal_model_dir;
-                        self.router = opened.router;
-                        if self.brain.is_none() {
-                            self.brain_v2_dir = opened.brain_v2_dir;
-                            self.brain = opened.brain;
+            EngineCommand::RunExtendedSort {
+                subpath,
+                mode,
+                keep_original_names,
+                top_level_only,
+                group_events,
+                event_gap_hours,
+                split_raw,
+                by_camera,
+            } => {
+                let engine_mode = match mode {
+                    SortModeDto::DocsOnly => SortMode::DocsOnly,
+                    SortModeDto::Photos => SortMode::Photos,
+                    SortModeDto::NonDocs => SortMode::NonDocs,
+                    SortModeDto::All => SortMode::All,
+                };
+                let mut ext_opts = ExtendedSortOptions {
+                    mode: engine_mode,
+                    top_level_only,
+                    protect_bundles: true,
+                    include_code_and_data: false,
+                    ..ExtendedSortOptions::default()
+                };
+                ext_opts.media.group_events = group_events;
+                ext_opts.media.event_gap_hours = event_gap_hours.max(1);
+                ext_opts.media.split_raw = split_raw;
+                ext_opts.media.by_camera = by_camera;
+                match self.propose_extended_sort_plan(
+                    &subpath,
+                    SortPlanOptions {
+                        create_manifest: true,
+                        keep_original_names,
+                        stage_review_queue: false,
+                        csv_out: None,
+                    },
+                    ext_opts,
+                ) {
+                    Ok(out) => {
+                        let rows = out
+                            .rows
+                            .into_iter()
+                            .map(|r| {
+                                let source_label = match r.plan.route_source {
+                                    RouteSource::PersonalTrainer => "Learned",
+                                    RouteSource::ModernBase => "Built-in",
+                                    RouteSource::MediaExif => "Photo EXIF",
+                                    RouteSource::MetadataRule => "File Type",
+                                    RouteSource::ReviewFallback => "Needs Review",
+                                }
+                                .to_string();
+                                let review_reason = if r.plan.needs_review {
+                                    if r.plan.confidence <= 0.01 {
+                                        "no readable text or unsupported scan".to_string()
+                                    } else {
+                                        "low confidence".to_string()
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                SortRowView {
+                                    old_path: r.old_path,
+                                    proposed_path: r.proposed_path,
+                                    confidence: r.plan.confidence,
+                                    source_label,
+                                    needs_review: r.plan.needs_review,
+                                    review_reason,
+                                    iso_date: r.plan.iso_date,
+                                    base_category: format!("{:?}", r.plan.base_category),
+                                }
+                            })
+                            .collect();
+                        EngineEvent::ExtendedSortPreview {
+                            rows,
+                            manifest: out.manifest,
+                            auto_routed_count: out.auto_routed_count,
+                            personal_routed_count: out.personal_routed_count,
+                            review_count: out.review_count,
+                            unchanged_in_place_count: out.unchanged_in_place_count,
+                            protected_bundle_count: out.protected_bundle_count,
+                            protected_bundle_files: out.protected_bundle_files,
                         }
                     }
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
+            EngineCommand::TrainPersonalFolders { root } => {
+                if self.index.is_none() {
+                    let use_app_data = self.use_app_data_db;
+                    let turbo = self.prefs.turbo_ntfs_enabled;
+                    let _ = self.switch_workspace(&root, use_app_data, turbo);
                 }
                 match self.train_personal_folders(None) {
                     Ok(rep) => EngineEvent::PersonalTrainerReady {

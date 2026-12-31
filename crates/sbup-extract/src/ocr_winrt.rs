@@ -227,8 +227,17 @@ mod winrt_impl {
     }
 
     pub fn recognize_image_bytes(bytes: &[u8]) -> Result<OcrPageResult, ApiError> {
-        if bytes.is_empty() {
-            return Err(ApiError::Ocr("empty image payload".to_string()));
+        if bytes.len() < 16 {
+            return Err(ApiError::Ocr("empty or truncated image payload".to_string()));
+        }
+        let looks_like_known_image = bytes.starts_with(&[0xFF, 0xD8])
+            || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+            || bytes.starts_with(b"BM")
+            || bytes.starts_with(b"II*\0")
+            || bytes.starts_with(b"MM\0*")
+            || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
+        if !looks_like_known_image {
+            return Err(ApiError::Ocr("invalid or unsupported image header".to_string()));
         }
         let (engine, lang) = create_engine()?;
         let stream = bytes_to_stream(bytes)?;

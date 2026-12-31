@@ -372,6 +372,33 @@ pub fn validate_open_file_target(
     Ok((norm_rel, abs_path))
 }
 
+pub fn validate_ui_open_target(
+    root: impl AsRef<Path>,
+    rel_path: &str,
+) -> Result<(String, PathBuf), NtfsGuardError> {
+    let (norm_rel, abs_path) = safe_resolve_under_root(root, rel_path, ResolveOptions::default())?;
+    let meta = fs::symlink_metadata(&abs_path)?;
+    if !meta.is_file() || is_reparse_or_symlink(&abs_path) {
+        return Err(NtfsGuardError::ReparsePoint(format!(
+            "open target is missing or unsafe: {norm_rel:?}"
+        )));
+    }
+    let ext = abs_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if BLOCKED_OPEN_EXTENSIONS.contains(&ext.as_str())
+        || !(ALLOWED_DOCUMENT_EXTENSIONS.contains(&ext.as_str())
+            || sbup_contracts::is_non_exec_sortable_extension(&ext))
+    {
+        return Err(NtfsGuardError::DisallowedOpenExtension(format!(
+            "disallowed file extension for open_file: .{ext}"
+        )));
+    }
+    Ok((norm_rel, abs_path))
+}
+
 pub fn sanitize_filename_slug(
     raw_title: &str,
     ext: &str,

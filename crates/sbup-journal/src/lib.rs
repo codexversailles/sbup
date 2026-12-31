@@ -394,6 +394,69 @@ struct ResolvedPreflightOp {
     dst_abs: PathBuf,
 }
 
+struct ManifestClaimGuard<'a> {
+    mgr: &'a UndoJournalManager,
+    manifest_id: String,
+    released: bool,
+}
+
+impl<'a> ManifestClaimGuard<'a> {
+    fn acquire(mgr: &'a UndoJournalManager, manifest_id: &str) -> Result<Self, JournalError> {
+        let mut conn = mgr.open_connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let status: String = tx
+            .query_row(
+                "SELECT status FROM manifests WHERE manifest_id = ?1",
+                params![manifest_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    JournalError::NotFound(format!("unknown manifest_id: {manifest_id:?}"))
+                }
+                other => JournalError::Sql(other),
+            })?;
+        if status != "PENDING" {
+            return Err(JournalError::NotPending(format!(
+                "manifest {manifest_id} is {status}, not PENDING"
+            )));
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO manifest_locks(manifest_id, claimed_at) VALUES (?1, ?2)",
+            params![manifest_id, now_utc_iso()],
+        )?;
+        if inserted == 0 {
+            return Err(JournalError::NotPending(format!(
+                "manifest {manifest_id} is already being applied"
+            )));
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(Self {
+            mgr,
+            manifest_id: manifest_id.to_string(),
+            released: false,
+        })
+    }
+
+    fn mark_released(&mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for ManifestClaimGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            if let Ok(conn) = self.mgr.open_connection() {
+                let _ = conn.execute(
+                    "DELETE FROM manifest_locks WHERE manifest_id = ?1",
+                    params![self.manifest_id],
+                );
+            }
+        }
+    }
+}
+
 pub struct UndoJournalManager {
     root: PathBuf,
     db_path: PathBuf,
@@ -629,6 +692,8 @@ impl UndoJournalManager {
             ));
         }
 
+        let mut claim = ManifestClaimGuard::acquire(self, manifest_id)?;
+
         let mut resolved: Vec<ResolvedPreflightOp> = Vec::with_capacity(manifest.operations.len());
         let mut seen_sources: HashSet<String> = HashSet::new();
         let mut seen_dests: HashSet<String> = HashSet::new();
@@ -805,11 +870,21 @@ impl UndoJournalManager {
                 }
             }
             remove_created_dirs_if_empty(&self.root, &created_dirs);
-            if let Ok(conn) = self.open_connection() {
-                let _ = conn.execute(
-                    "UPDATE manifests SET status = 'FAILED' WHERE manifest_id = ?1",
-                    params![manifest_id],
-                );
+            if let Ok(mut conn) = self.open_connection() {
+                if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                {
+                    let _ = tx.execute(
+                        "UPDATE manifests SET status = 'FAILED'
+                         WHERE manifest_id = ?1 AND status = 'PENDING'",
+                        params![manifest_id],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM manifest_locks WHERE manifest_id = ?1",
+                        params![manifest_id],
+                    );
+                    let _ = tx.commit();
+                    claim.mark_released();
+                }
             }
             return Err(err);
         }
@@ -857,7 +932,12 @@ impl UndoJournalManager {
              WHERE manifest_id = ?3",
             params![now_iso, tx_id, manifest_id],
         )?;
+        tx.execute(
+            "DELETE FROM manifest_locks WHERE manifest_id = ?1",
+            params![manifest_id],
+        )?;
         tx.commit()?;
+        claim.mark_released();
         drop(conn);
 
         let operations = completed

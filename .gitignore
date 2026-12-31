@@ -2,6 +2,9 @@
 **/*.rs.bk
 .sbup/
 .sbup_quarantine/
+dist/
+ui/node_modules/
+ui/dist/
 .janitor/
 .janitor_quarantine/
 .cache/

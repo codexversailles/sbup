@@ -12,6 +12,7 @@ members = [
     "crates/sbup-journal",
     "crates/sbup-engine",
     "crates/sbup-cli",
+    "crates/sbup-tauri",
 ]
 
 [workspace.package]
@@ -38,3 +39,11 @@ notify = "9.0.1"
 windows = "0.101.0"
 nom-exif = "3.8.3"
 candle-core = { version = "0.11.1", default-features = false }
+tauri = "2"
+tauri-build = "2"
+rfd = "0.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

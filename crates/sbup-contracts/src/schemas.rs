@@ -368,13 +368,14 @@ impl ActionPlanV2 {
                 if q.is_empty() || q.len() > 120 {
                     return Err(SchemaError::InvalidArgument("invalid query length".to_string()));
                 }
+                let filter_max_year = max_year.max(2100);
                 if let Some(d) = date_from {
-                    if !is_valid_iso_date(d, max_year) {
+                    if !is_valid_iso_date(d, filter_max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
                     }
                 }
                 if let Some(d) = date_to {
-                    if !is_valid_iso_date(d, max_year) {
+                    if !is_valid_iso_date(d, filter_max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
                     }
                 }
@@ -424,13 +425,14 @@ impl ActionPlanV2 {
                 if q.is_empty() || q.len() > 120 {
                     return Err(SchemaError::InvalidArgument("invalid query length".to_string()));
                 }
+                let filter_max_year = max_year.max(2100);
                 if let Some(d) = date_from {
-                    if !is_valid_iso_date(d, max_year) {
+                    if !is_valid_iso_date(d, filter_max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
                     }
                 }
                 if let Some(d) = date_to {
-                    if !is_valid_iso_date(d, max_year) {
+                    if !is_valid_iso_date(d, filter_max_year) {
                         return Err(SchemaError::InvalidIsoDate(d.clone()));
                     }
                 }

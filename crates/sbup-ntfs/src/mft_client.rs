@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -7,10 +7,115 @@ use sbup_api::{ApiError, DriveScanner, FileMetaEntry};
 
 use crate::exclusions::{ExclusionPolicy, is_rel_path_excluded};
 use crate::mft_protocol::{
-    MftRequest, MftResponse, extract_drive_and_subpath, pipe_name_for_current_user,
+    MftEntry, MftRequest, MftResponse, extract_drive_and_subpath, pipe_name_for_current_user,
 };
 use crate::scanner::{ParallelWin32Scanner, Tier1Entry, Tier1ScanReport};
-use crate::{NtfsGuardError, ResolveOptions, canonicalize_root, safe_resolve_under_root};
+use crate::{
+    NtfsGuardError, ResolveOptions, canonicalize_root, safe_resolve_under_root,
+    validate_relative_path,
+};
+
+pub const MAX_PIPE_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn parse_framed_pipe_response<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> Result<MftResponse, String> {
+    let mut limited = BufReader::new(reader.take(max_bytes.saturating_add(1)));
+    let mut line = String::new();
+    let n = limited
+        .read_line(&mut line)
+        .map_err(|e| format!("pipe read failed: {e}"))?;
+    if n as u64 > max_bytes {
+        return Err(format!("helper frame exceeds max allowed {max_bytes} bytes"));
+    }
+    if line.trim().is_empty() {
+        return Err("empty response from MFT helper".to_string());
+    }
+    serde_json::from_str::<MftResponse>(line.trim())
+        .map_err(|e| format!("invalid helper JSON: {e}"))
+}
+
+pub fn filter_helper_entries(
+    canon_root: &Path,
+    volume_serial: u64,
+    raw_entries: Vec<MftEntry>,
+    policy: &ExclusionPolicy,
+) -> (Vec<Tier1Entry>, Vec<String>, usize, usize, usize, usize) {
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut folders = Vec::new();
+    let mut excluded_files = 0usize;
+    let mut excluded_dirs = 0usize;
+    let mut skipped_reparse_points = 0usize;
+    let mut skipped_unsafe_names = 0usize;
+
+    for item in raw_entries {
+        if item.is_reparse_point {
+            skipped_reparse_points += 1;
+            continue;
+        }
+        if validate_relative_path(&item.rel_path, ResolveOptions::default()).is_err() {
+            skipped_unsafe_names += 1;
+            continue;
+        }
+        let (norm_rel, abs_path) = match safe_resolve_under_root(
+            canon_root,
+            &item.rel_path,
+            ResolveOptions::default(),
+        ) {
+            Ok(v) => v,
+            Err(NtfsGuardError::ReparsePoint(_)) => {
+                skipped_reparse_points += 1;
+                continue;
+            }
+            Err(_) => {
+                skipped_unsafe_names += 1;
+                continue;
+            }
+        };
+        let excl = is_rel_path_excluded(&norm_rel, item.is_dir, policy);
+        if item.is_dir {
+            if excl.is_some() {
+                excluded_dirs += 1;
+            }
+            folders.push(norm_rel);
+        } else {
+            let (size_bytes, mtime_ns) = if item.size_bytes == 0 && item.mtime_ns == 0 {
+                fs::symlink_metadata(&abs_path)
+                    .map(|m| (m.len(), crate::metadata_mtime_ns(&m)))
+                    .unwrap_or((0, 0))
+            } else {
+                (item.size_bytes, item.mtime_ns)
+            };
+            let is_excluded = excl.is_some();
+            if is_excluded {
+                excluded_files += 1;
+            }
+            entries.push(Tier1Entry {
+                volume_serial,
+                mft_file_id: item.mft_file_id,
+                parent_file_id: item.parent_file_id,
+                rel_path: norm_rel,
+                abs_path,
+                ext: item.ext,
+                size_bytes,
+                mtime_ns,
+                is_reparse_point: false,
+                is_excluded,
+                exclusion_reason: excl,
+            });
+        }
+    }
+
+    (
+        entries,
+        folders,
+        excluded_files,
+        excluded_dirs,
+        skipped_reparse_points,
+        skipped_unsafe_names,
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct MftUsnScanner {
@@ -43,16 +148,7 @@ impl MftUsnScanner {
         pipe.flush()
             .map_err(|e| format!("pipe flush failed: {e}"))?;
 
-        let mut reader = BufReader::new(pipe);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("pipe read failed: {e}"))?;
-        if line.trim().is_empty() {
-            return Err("empty response from MFT helper".to_string());
-        }
-        serde_json::from_str::<MftResponse>(line.trim())
-            .map_err(|e| format!("invalid helper JSON: {e}"))
+        parse_framed_pipe_response(pipe, MAX_PIPE_FRAME_BYTES)
     }
 
     pub fn ping_helper(&self) -> Result<(String, bool), String> {
@@ -103,46 +199,14 @@ impl MftUsnScanner {
                 entries: raw_entries,
                 ..
             } => {
-                let mut entries = Vec::with_capacity(raw_entries.len());
-                let mut folders = Vec::new();
-                let mut excluded_files = 0usize;
-                let mut excluded_dirs = 0usize;
-
-                for item in raw_entries {
-                    let excl = is_rel_path_excluded(&item.rel_path, item.is_dir, &self.policy);
-                    if item.is_dir {
-                        if excl.is_some() {
-                            excluded_dirs += 1;
-                        }
-                        folders.push(item.rel_path);
-                    } else {
-                        let abs_path = canon_root.join(item.rel_path.replace('/', "\\"));
-                        let (size_bytes, mtime_ns) = if item.size_bytes == 0 && item.mtime_ns == 0 {
-                            fs::symlink_metadata(&abs_path)
-                                .map(|m| (m.len(), crate::metadata_mtime_ns(&m)))
-                                .unwrap_or((0, 0))
-                        } else {
-                            (item.size_bytes, item.mtime_ns)
-                        };
-                        let is_excluded = excl.is_some();
-                        if is_excluded {
-                            excluded_files += 1;
-                        }
-                        entries.push(Tier1Entry {
-                            volume_serial,
-                            mft_file_id: item.mft_file_id,
-                            parent_file_id: item.parent_file_id,
-                            rel_path: item.rel_path,
-                            abs_path,
-                            ext: item.ext,
-                            size_bytes,
-                            mtime_ns,
-                            is_reparse_point: item.is_reparse_point,
-                            is_excluded,
-                            exclusion_reason: excl,
-                        });
-                    }
-                }
+                let (
+                    entries,
+                    folders,
+                    excluded_files,
+                    excluded_dirs,
+                    skipped_reparse_points,
+                    skipped_unsafe_names,
+                ) = filter_helper_entries(&canon_root, volume_serial, raw_entries, &self.policy);
 
                 Ok(Tier1ScanReport {
                     scan_mode: "ntfs_mft_usn".to_string(),
@@ -154,8 +218,8 @@ impl MftUsnScanner {
                     excluded_files,
                     excluded_dirs,
                     skipped_lock_files: 0,
-                    skipped_reparse_points: 0,
-                    skipped_unsafe_names: 0,
+                    skipped_reparse_points,
+                    skipped_unsafe_names,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     fallback_note: None,
                 })
