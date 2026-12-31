@@ -616,9 +616,6 @@ export default function App() {
           const expandKey = `${msgId}_${idx}`;
           const isExpanded = expandedGroups[expandKey] ?? defaultExpanded;
           const isQuarantine = grp.opKind === 'QUARANTINE';
-          const showAllKey = `${expandKey}_all`;
-          const showAll = expandedGroups[showAllKey] ?? false;
-          const visibleFiles = showAll ? grp.files : grp.files.slice(0, 25);
 
           return (
             <div key={expandKey} className="overflow-hidden rounded-2xl bg-[#0c0f17] p-3.5">
@@ -710,24 +707,11 @@ export default function App() {
 
               {isExpanded && (
                 <div className="mt-2.5 rounded-xl bg-black/25 p-2.5">
-                  <div className="flex items-center justify-between pb-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                    <span>
-                      Files going into {grp.folderName} ({grp.files.length})
-                    </span>
-                    {grp.files.length > 25 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedGroups((prev) => ({ ...prev, [showAllKey]: !showAll }))
-                        }
-                        className="tactile rounded bg-white/[0.06] px-2 py-0.5 text-[10px] normal-case text-sky-300 hover:bg-white/[0.12]"
-                      >
-                        {showAll ? 'Show fewer' : `Show all ${grp.files.length}`}
-                      </button>
-                    )}
+                  <div className="pb-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                    Files going into {grp.folderName} ({grp.files.length})
                   </div>
                   <div className="scroller max-h-56 space-y-1 overflow-y-auto pr-1">
-                    {visibleFiles.map((f, fIdx) => (
+                    {grp.files.map((f, fIdx) => (
                       <div
                         key={`${f.name}_${fIdx}`}
                         className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-xs"
