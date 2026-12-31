@@ -1,0 +1,13 @@
+{
+  "model_id": "Snowflake/snowflake-arctic-embed-xs",
+  "architecture": "bert_int8_rowwise",
+  "hidden_size": 384,
+  "num_hidden_layers": 6,
+  "num_attention_heads": 12,
+  "intermediate_size": 1536,
+  "vocab_size": 30522,
+  "max_position_embeddings": 512,
+  "layer_norm_eps": 1e-12,
+  "query_prefix": "Represent this sentence for searching relevant passages: ",
+  "default_max_seq_len": 128
+}

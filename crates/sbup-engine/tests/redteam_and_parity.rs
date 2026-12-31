@@ -557,5 +557,13 @@ fn nested_command_move_and_sub3ms_hybrid_search_parity() {
     }
     latencies_ms.sort_by(|a, b| a.total_cmp(b));
     let p50 = latencies_ms[latencies_ms.len() / 2];
-    assert!(p50 < 15.0, "debug hybrid search p50 too high: {p50:.2} ms");
+    let budget_ms = if eng.index().expect("idx").has_neural_embedder() {
+        150.0
+    } else {
+        15.0
+    };
+    assert!(
+        p50 < budget_ms,
+        "hybrid search p50 too high: {p50:.2} ms (budget {budget_ms:.1} ms)"
+    );
 }
