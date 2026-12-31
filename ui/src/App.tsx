@@ -415,6 +415,8 @@ export default function App() {
   const treeFileRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const sessionLoadedRef = useRef(false);
   const latestPayloadRef = useRef<string | null>(null);
+  const dirChildrenCacheRef = useRef<Record<string, FolderChildrenCacheEntry>>({});
+  dirChildrenCacheRef.current = dirChildrenCache;
 
   const pushMsg = (msg: ChatMessage) => {
     setMessages((prev) => [...prev, msg]);
@@ -549,7 +551,6 @@ export default function App() {
         if ('ScanProgress' in deepEv) {
           const dp = deepEv.ScanProgress as { files_seen: number; mode: string; elapsed_ms: number };
           await refreshStatus();
-          await loadScannedFiles('.', '', 0, false);
           const deepTime =
             dp.elapsed_ms >= 1000
               ? `${(dp.elapsed_ms / 1000).toFixed(1)} s`
@@ -709,33 +710,35 @@ export default function App() {
     if (!hoveredRelPath) return;
     const norm = normalizeRelPath(hoveredRelPath);
     const ancestors = ancestorFolderPaths(norm);
-    if (ancestors.length > 0) {
-      setExpandedTreeDirs((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const dir of ancestors) {
-          if (!next[dir]) {
-            next[dir] = true;
-            changed = true;
+    const timer = window.setTimeout(() => {
+      if (ancestors.length > 0) {
+        setExpandedTreeDirs((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const dir of ancestors) {
+            if (!next[dir]) {
+              next[dir] = true;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        if (!filesFilter.trim() && status.root) {
+          const missing = ancestors.filter((d) => !dirChildrenCacheRef.current[d]);
+          if (missing.length > 0) {
+            void Promise.all(missing.map((d) => loadFolderChildren(d, includeExcludedTree)));
           }
         }
-        return changed ? next : prev;
-      });
-      if (!filesFilter.trim() && status.root) {
-        const missing = ancestors.filter((d) => !dirChildrenCache[d]);
-        if (missing.length > 0) {
-          void Promise.all(missing.map((d) => loadFolderChildren(d, includeExcludedTree)));
+      }
+      window.requestAnimationFrame(() => {
+        const node = treeFileRefs.current[norm];
+        if (node) {
+          node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
-      }
-    }
-    const raf = window.requestAnimationFrame(() => {
-      const node = treeFileRefs.current[norm];
-      if (node) {
-        node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [hoveredRelPath, dirChildrenCache]);
+      });
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [hoveredRelPath]);
 
   useEffect(() => {
     const dialog = previewDialogRef.current;

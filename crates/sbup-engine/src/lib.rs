@@ -3,7 +3,7 @@ use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,9 +22,10 @@ use sbup_extract::{
     ExtractError, extract_document, is_media_lane_candidate_ext, is_ocr_image_extension,
     is_photo_or_raw_ext, normalize_ext, summarize_text,
 };
+pub use sbup_index::{IndexStore, RefreshOptions};
 use sbup_index::{
-    CandidateSlots, DedupReport, DriveMapSummary, IndexError, IndexLocation, IndexStore,
-    IndexedDocumentText, InventoryEntry, OcrInspectResult, RefreshOptions, ScanMetrics,
+    CandidateSlots, CompactVectorEmbedder, DedupReport, DriveMapSummary, IndexError, IndexLocation,
+    IndexedDocumentText, InventoryEntry, OcrInspectResult, ScanMetrics,
     SearchResponse, SummaryResult,
 };
 use sbup_journal::{
@@ -102,6 +103,7 @@ pub struct ExtendedSortOptions {
     pub top_level_only: bool,
     pub protect_bundles: bool,
     pub include_code_and_data: bool,
+    pub skip_refresh_if_indexed: bool,
     pub media: MediaSortOptions,
 }
 
@@ -112,6 +114,7 @@ impl Default for ExtendedSortOptions {
             top_level_only: false,
             protect_bundles: true,
             include_code_and_data: false,
+            skip_refresh_if_indexed: false,
             media: MediaSortOptions {
                 max_year: current_utc_year(),
                 ..MediaSortOptions::default()
@@ -1024,9 +1027,10 @@ fn build_airgapped_slot_prompt(command: &str, slots: &CandidateSlots) -> String 
 pub struct SbupEngine {
     prefs: UiPrefs,
     use_app_data_db: bool,
-    index: Option<IndexStore>,
+    index: Option<Arc<IndexStore>>,
     journal: Option<UndoJournalManager>,
     svd_dir: Option<PathBuf>,
+    shared_embedder: Option<Arc<CompactVectorEmbedder>>,
     router_v2_dir: Option<PathBuf>,
     brain_v2_dir: Option<PathBuf>,
     personal_model_dir: Option<PathBuf>,
@@ -1041,12 +1045,17 @@ impl SbupEngine {
             .as_deref()
             .and_then(|d| CommandBrain::load(d).ok())
             .map(Mutex::new);
+        let svd_dir = discover_default_svd_dir();
+        let shared_embedder = Some(Arc::new(CompactVectorEmbedder::from_svd_dir(
+            svd_dir.as_deref(),
+        )));
         Self {
             prefs,
             use_app_data_db: true,
             index: None,
             journal: None,
-            svd_dir: discover_default_svd_dir(),
+            svd_dir,
+            shared_embedder,
             router_v2_dir: discover_default_router_v2_dir(),
             brain_v2_dir,
             personal_model_dir: None,
@@ -1071,13 +1080,33 @@ impl SbupEngine {
         svd_dir: Option<&Path>,
         router_v2_dir: Option<&Path>,
     ) -> Result<Self, EngineError> {
+        Self::open_with_cached_models(root, location, prefs, svd_dir, router_v2_dir, None, true)
+    }
+
+    fn open_with_cached_models(
+        root: impl AsRef<Path>,
+        location: IndexLocation,
+        prefs: UiPrefs,
+        svd_dir: Option<&Path>,
+        router_v2_dir: Option<&Path>,
+        cached_embedder: Option<Arc<CompactVectorEmbedder>>,
+        load_brain: bool,
+    ) -> Result<Self, EngineError> {
         let resolved_svd = svd_dir.map(Path::to_path_buf).or_else(discover_default_svd_dir);
         let resolved_router = router_v2_dir
             .map(Path::to_path_buf)
             .or_else(discover_default_router_v2_dir);
-        let resolved_brain = discover_default_brain_v2_dir();
+        let resolved_brain = if load_brain {
+            discover_default_brain_v2_dir()
+        } else {
+            None
+        };
         let use_app_data_db = matches!(location, IndexLocation::CustomDb(_));
-        let store = IndexStore::open(&root, location, resolved_svd.as_deref())?;
+        let store = match cached_embedder {
+            Some(emb) => IndexStore::open_with_shared_embedder(&root, location, emb)?,
+            None => IndexStore::open(&root, location, resolved_svd.as_deref())?,
+        };
+        let shared_embedder = Some(store.shared_embedder());
         let journal = UndoJournalManager::new(store.root(), store.db_path())?;
         let personal_dir = default_personal_model_dir(store.db_path());
 
@@ -1103,9 +1132,10 @@ impl SbupEngine {
         Ok(Self {
             prefs,
             use_app_data_db,
-            index: Some(store),
+            index: Some(Arc::new(store)),
             journal: Some(journal),
             svd_dir: resolved_svd,
+            shared_embedder,
             router_v2_dir: resolved_router,
             brain_v2_dir: resolved_brain,
             personal_model_dir: Some(personal_dir),
@@ -1159,7 +1189,31 @@ impl SbupEngine {
     }
 
     pub fn index(&self) -> Result<&IndexStore, EngineError> {
-        self.index.as_ref().ok_or(EngineError::NoRoot)
+        self.index.as_deref().ok_or(EngineError::NoRoot)
+    }
+
+    pub fn prepare_background_scan(
+        &mut self,
+        root: &str,
+        use_turbo_ntfs: bool,
+    ) -> Result<(Arc<IndexStore>, RefreshOptions), EngineError> {
+        let already_open = self
+            .index
+            .as_ref()
+            .and_then(|s| canonicalize_root(root).ok().map(|c| c == s.root()))
+            .unwrap_or(false);
+        if !already_open {
+            let use_app_data = self.use_app_data_db;
+            self.switch_workspace(root, use_app_data, use_turbo_ntfs)?;
+        }
+        let store = self
+            .index
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(EngineError::NoRoot)?;
+        let mut opts = self.default_refresh_options();
+        opts.use_turbo_ntfs = use_turbo_ntfs;
+        Ok((store, opts))
     }
 
     pub fn journal(&self) -> Result<&UndoJournalManager, EngineError> {
@@ -1466,9 +1520,19 @@ impl SbupEngine {
         &self,
         subpath: &str,
     ) -> Result<DedupPlanOutcome, EngineError> {
+        self.propose_dedup_quarantine_plan_with_refresh(subpath, true)
+    }
+
+    pub fn propose_dedup_quarantine_plan_with_refresh(
+        &self,
+        subpath: &str,
+        force_refresh: bool,
+    ) -> Result<DedupPlanOutcome, EngineError> {
         let store = self.index()?;
         let journal = self.journal()?;
-        store.refresh_index(subpath)?;
+        if force_refresh || store.indexed_file_count() == 0 {
+            store.refresh_index(subpath)?;
+        }
         let report = store.find_duplicates(subpath)?;
         let batch_tag = generate_id("dup");
 
@@ -1962,6 +2026,7 @@ impl SbupEngine {
                         top_level_only,
                         protect_bundles: true,
                         include_code_and_data: false,
+                        skip_refresh_if_indexed: true,
                         media: MediaSortOptions {
                             group_events,
                             event_gap_hours: 4,
@@ -2392,7 +2457,9 @@ impl SbupEngine {
             refresh_opts.tier1_only = true;
             refresh_opts.ocr_enabled = false;
         }
-        store.refresh_index_with_options(subpath, &refresh_opts)?;
+        if !ext_opts.skip_refresh_if_indexed || store.indexed_file_count() == 0 {
+            store.refresh_index_with_options(subpath, &refresh_opts)?;
+        }
 
         let all_inventory_paths = store.list_inventory_paths(".")?;
         let protected_bundles = if ext_opts.protect_bundles {
@@ -2804,7 +2871,20 @@ impl SbupEngine {
     ) -> Result<ExecutionReceipt, EngineError> {
         self.index()?.close_read_connection();
         let receipt = self.journal()?.apply_manifest(manifest_id, expected_sha256)?;
-        let _ = self.index()?.refresh_index(".");
+        let moves: Vec<(String, String)> = receipt
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.op,
+                    OperationKind::Move | OperationKind::Rename | OperationKind::Quarantine
+                )
+            })
+            .map(|op| (op.old_rel_path.clone(), op.new_rel_path.clone()))
+            .collect();
+        if !moves.is_empty() {
+            let _ = self.index()?.sync_moved_paths(&moves);
+        }
         Ok(receipt)
     }
 
@@ -2815,7 +2895,24 @@ impl SbupEngine {
             Some(ManifestKind::BatchSort)
         );
         let receipt = self.journal()?.undo_transaction(tx_id)?;
-        let _ = self.index()?.refresh_index(".");
+        let restored_moves: Vec<(String, String)> = receipt
+            .operations
+            .iter()
+            .filter(|op| matches!(op.op, OperationKind::Move | OperationKind::Rename))
+            .map(|op| (op.reverted_from.clone(), op.restored_to.clone()))
+            .collect();
+        if !restored_moves.is_empty() {
+            let _ = self.index()?.sync_moved_paths(&restored_moves);
+        }
+        let mut fast_opts = self.default_refresh_options();
+        fast_opts.ocr_enabled = false;
+        for op in &receipt.operations {
+            if op.op == OperationKind::Quarantine {
+                let _ = self
+                    .index()?
+                    .refresh_index_with_options(&op.restored_to, &fast_opts);
+            }
+        }
 
         if was_batch_sort {
             if let (Ok(store), Some(personal_dir), Some(router_lock)) = (
@@ -3046,17 +3143,22 @@ impl SbupEngine {
         let mut prefs = self.prefs.clone();
         prefs.turbo_ntfs_enabled = use_turbo_ntfs;
         let location = self.resolve_location_for_root(root, use_app_data_db)?;
-        let opened = Self::open_with_models(
+        let opened = Self::open_with_cached_models(
             root,
             location,
             prefs.clone(),
             self.svd_dir.as_deref(),
             self.router_v2_dir.as_deref(),
+            self.shared_embedder.clone(),
+            self.brain.is_none(),
         )?;
         self.prefs = prefs;
         self.use_app_data_db = use_app_data_db;
         self.index = opened.index;
         self.journal = opened.journal;
+        if self.shared_embedder.is_none() {
+            self.shared_embedder = opened.shared_embedder;
+        }
         self.personal_model_dir = opened.personal_model_dir;
         self.router = opened.router;
         if self.brain.is_none() {
@@ -3138,7 +3240,15 @@ impl SbupEngine {
             } => {
                 let mut opts = self.default_refresh_options();
                 opts.use_turbo_ntfs = use_turbo_ntfs;
-                match self.drive_map(&subpath, 200, &opts) {
+                let cached_map = self
+                    .index
+                    .as_ref()
+                    .and_then(|s| s.build_drive_map_from_index(&subpath, 200).ok().flatten());
+                let map_res = match cached_map {
+                    Some(m) => Ok(m),
+                    None => self.drive_map(&subpath, 200, &opts),
+                };
+                match map_res {
                     Ok(map) => {
                         let bundle_roots: HashSet<String> = self
                             .index
@@ -3265,7 +3375,12 @@ impl SbupEngine {
                 }
             }
             EngineCommand::ScanDuplicates { subpath } => {
-                match self.propose_dedup_quarantine_plan(&subpath) {
+                let force_refresh = self
+                    .index
+                    .as_ref()
+                    .map(|s| s.indexed_file_count() == 0)
+                    .unwrap_or(true);
+                match self.propose_dedup_quarantine_plan_with_refresh(&subpath, force_refresh) {
                     Ok(out) => {
                         let op_sizes: HashMap<String, u64> = out
                             .manifest
@@ -3389,6 +3504,7 @@ impl SbupEngine {
                     top_level_only,
                     protect_bundles: true,
                     include_code_and_data: false,
+                    skip_refresh_if_indexed: true,
                     ..ExtendedSortOptions::default()
                 };
                 ext_opts.media.group_events = group_events;

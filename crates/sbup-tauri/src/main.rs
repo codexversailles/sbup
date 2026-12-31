@@ -4,12 +4,13 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sbup_api::{EngineCommand, EngineEvent, UiPrefs};
-use sbup_engine::SbupEngine;
+use sbup_engine::{IndexStore, RefreshOptions, SbupEngine};
 use serde::Serialize;
 
 const MAX_SESSION_BYTES: usize = 4 * 1024 * 1024;
@@ -171,14 +172,39 @@ async fn check_ntfs_helper() -> Result<bool, String> {
         .map_err(|e| format!("ntfs ping join error: {e}"))
 }
 
-struct WorkerRequest {
-    cmd: EngineCommand,
-    reply: mpsc::Sender<EngineEvent>,
+enum WorkerRequest {
+    Command {
+        cmd: EngineCommand,
+        reply: mpsc::Sender<EngineEvent>,
+    },
+    PrepareBgScan {
+        root: String,
+        use_turbo_ntfs: bool,
+        reply: mpsc::Sender<Result<(Arc<IndexStore>, RefreshOptions), String>>,
+    },
 }
 
 struct EngineBridge {
     tx: Mutex<mpsc::Sender<WorkerRequest>>,
+    bg_cancel: Mutex<Arc<AtomicBool>>,
     errors: SharedErrorLog,
+}
+
+impl EngineBridge {
+    fn reset_bg_scan_token(&self) -> Arc<AtomicBool> {
+        let fresh = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.bg_cancel.lock() {
+            guard.store(true, Ordering::Relaxed);
+            *guard = Arc::clone(&fresh);
+        }
+        fresh
+    }
+
+    fn cancel_bg_scan(&self) {
+        if let Ok(guard) = self.bg_cancel.lock() {
+            guard.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[tauri::command]
@@ -197,9 +223,60 @@ async fn dispatch_command(
             msg
         })?
         .clone();
+
+    if let EngineCommand::ScanRoot {
+        root,
+        use_turbo_ntfs,
+    } = cmd
+    {
+        let cancel = state.reset_bg_scan_token();
+        let res = tauri::async_runtime::spawn_blocking(move || -> Result<EngineEvent, String> {
+            let (prep_tx, prep_rx) = mpsc::channel();
+            tx.send(WorkerRequest::PrepareBgScan {
+                root,
+                use_turbo_ntfs,
+                reply: prep_tx,
+            })
+            .map_err(|_| "engine worker disconnected".to_string())?;
+            let (store, opts) = prep_rx
+                .recv()
+                .map_err(|_| "engine worker closed reply channel".to_string())??;
+            match store.refresh_index_with_options_cancellable(".", &opts, Some(&cancel)) {
+                Ok(m) => Ok(EngineEvent::ScanProgress {
+                    files_seen: m.total_files,
+                    mode: m.scan_mode,
+                    elapsed_ms: m.elapsed_ms,
+                }),
+                Err(e) => Ok(EngineEvent::Error(e.to_string())),
+            }
+        })
+        .await
+        .map_err(|e| format!("background scan join error: {e}"))?;
+
+        return match res {
+            Ok(ev) => {
+                if let EngineEvent::Error(ref msg) = ev {
+                    push_rust_error(&errors, "engine", label, msg);
+                }
+                Ok(ev)
+            }
+            Err(e) => {
+                push_rust_error(&errors, "tauri", label, &e);
+                Err(e)
+            }
+        };
+    }
+
+    if matches!(
+        cmd,
+        EngineCommand::OpenWorkspace { .. } | EngineCommand::FastScanRoot { .. }
+    ) {
+        state.cancel_bg_scan();
+    }
+
     let res = tauri::async_runtime::spawn_blocking(move || {
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(WorkerRequest {
+        tx.send(WorkerRequest::Command {
             cmd,
             reply: reply_tx,
         })
@@ -263,14 +340,29 @@ fn main() {
     thread::spawn(move || {
         let mut engine = SbupEngine::new(UiPrefs::default());
         while let Ok(req) = req_rx.recv() {
-            let ev = engine.handle_command(req.cmd);
-            let _ = req.reply.send(ev);
+            match req {
+                WorkerRequest::Command { cmd, reply } => {
+                    let ev = engine.handle_command(cmd);
+                    let _ = reply.send(ev);
+                }
+                WorkerRequest::PrepareBgScan {
+                    root,
+                    use_turbo_ntfs,
+                    reply,
+                } => {
+                    let res = engine
+                        .prepare_background_scan(&root, use_turbo_ntfs)
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(res);
+                }
+            }
         }
     });
 
     tauri::Builder::default()
         .manage(EngineBridge {
             tx: Mutex::new(req_tx),
+            bg_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             errors,
         })
         .invoke_handler(tauri::generate_handler![

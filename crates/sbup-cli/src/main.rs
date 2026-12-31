@@ -477,6 +477,7 @@ fn run_cli() -> Result<(), String> {
                 top_level_only: has_flag(rest, "--top-level-only"),
                 protect_bundles: !has_flag(rest, "--include-bundles"),
                 include_code_and_data: has_flag(rest, "--include-code"),
+                skip_refresh_if_indexed: false,
                 media: MediaSortOptions {
                     group_events: has_flag(rest, "--group-events"),
                     event_gap_hours: gap_hours.max(1),

@@ -4,7 +4,8 @@ pub mod embedder;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -442,7 +443,7 @@ fn build_centered_snippet(raw_text: &str, query_tokens: &[String], max_len: usiz
 pub struct IndexStore {
     root: PathBuf,
     db_path: PathBuf,
-    embedder: CompactVectorEmbedder,
+    embedder: Arc<CompactVectorEmbedder>,
     dedup_rules: DedupRules,
     rrf_config: RrfConfig,
     read_conn: Mutex<Option<Connection>>,
@@ -454,6 +455,15 @@ impl IndexStore {
         location: IndexLocation,
         svd_dir: Option<&Path>,
     ) -> Result<Self, IndexError> {
+        let embedder = Arc::new(CompactVectorEmbedder::from_svd_dir(svd_dir));
+        Self::open_with_shared_embedder(root, location, embedder)
+    }
+
+    pub fn open_with_shared_embedder(
+        root: impl AsRef<Path>,
+        location: IndexLocation,
+        embedder: Arc<CompactVectorEmbedder>,
+    ) -> Result<Self, IndexError> {
         register_sqlite_vec();
         let canon_root = canonicalize_root(root)?;
         let db_path = match location {
@@ -464,7 +474,6 @@ impl IndexStore {
             fs::create_dir_all(parent)?;
         }
 
-        let embedder = CompactVectorEmbedder::from_svd_dir(svd_dir);
         let dedup_rules: DedupRules = serde_json::from_str(EMBEDDED_DEDUP_RULES_JSON)?;
         let rrf_config: RrfConfig = serde_json::from_str(EMBEDDED_RRF_CONFIG_JSON)?;
 
@@ -478,6 +487,23 @@ impl IndexStore {
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    pub fn shared_embedder(&self) -> Arc<CompactVectorEmbedder> {
+        Arc::clone(&self.embedder)
+    }
+
+    pub fn indexed_file_count(&self) -> usize {
+        self.open_read_connection()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM files_inventory", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+            })
+            .unwrap_or(0)
+            .max(0) as usize
     }
 
     pub fn root(&self) -> &Path {
@@ -644,8 +670,16 @@ impl IndexStore {
         subpath: &str,
         opts: &RefreshOptions,
     ) -> Result<ScanMetrics, IndexError> {
+        self.refresh_index_with_options_cancellable(subpath, opts, None)
+    }
+
+    pub fn refresh_index_with_options_cancellable(
+        &self,
+        subpath: &str,
+        opts: &RefreshOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ScanMetrics, IndexError> {
         let t0 = Instant::now();
-        self.close_read_connection();
         let policy = if opts.include_excluded {
             ExclusionPolicy::include_everything()
         } else {
@@ -657,6 +691,24 @@ impl IndexStore {
             ..MftUsnScanner::default()
         };
         let tier1 = scanner.scan_subpath_with_fallback(&self.root, subpath, opts.use_turbo_ntfs)?;
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Ok(ScanMetrics {
+                scan_mode: tier1.scan_mode,
+                total_files: tier1.entries.len(),
+                indexed_new_or_changed: 0,
+                unchanged_skipped: 0,
+                removed_files: 0,
+                excluded_files: tier1.excluded_files,
+                ocr_pages_run: 0,
+                ocr_cache_hits: 0,
+                skipped_lock_files: tier1.skipped_lock_files,
+                skipped_reparse_points: tier1.skipped_reparse_points,
+                skipped_unsafe_names: tier1.skipped_unsafe_names,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                db_size_kb: 0.0,
+                fallback_note: tier1.fallback_note,
+            });
+        }
         let (norm_sub, _) = safe_resolve_under_root(
             &self.root,
             subpath,
@@ -727,21 +779,6 @@ impl IndexStore {
                 .collect::<Result<HashSet<_>, _>>()?;
             set
         };
-
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO drive_volumes(
-                volume_serial, root_path, usn_journal_id, last_usn, scan_mode, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                tier1.volume_serial as i64,
-                self.root.to_string_lossy().as_ref(),
-                tier1.usn_journal_id as i64,
-                tier1.last_usn,
-                tier1.scan_mode,
-                now_iso,
-            ],
-        )?;
 
         let mut folder_totals: HashMap<String, (usize, usize)> = HashMap::new();
         let mut total_standalone_images = 0usize;
@@ -825,32 +862,49 @@ impl IndexStore {
             }
         }
 
-        for entry_idx in meta_only_indices {
-            let entry = &tier1.entries[entry_idx];
-            let want_excl = i64::from(entry.is_excluded);
-            if entry.is_excluded && existing.contains_key(&entry.rel_path) {
-                Self::delete_document_rows(&tx, &entry.rel_path)?;
-            }
-            let mut inv_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO files_inventory(
-                    volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
-                    blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
-                    is_text_indexed, ocr_applied, indexed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', ?7, ?8, ?9, 0, 0, ?10)",
+        {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO drive_volumes(
+                    volume_serial, root_path, usn_journal_id, last_usn, scan_mode, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    tier1.volume_serial as i64,
+                    self.root.to_string_lossy().as_ref(),
+                    tier1.usn_journal_id as i64,
+                    tier1.last_usn,
+                    tier1.scan_mode,
+                    now_iso,
+                ],
             )?;
-            inv_stmt.execute(params![
-                entry.volume_serial as i64,
-                entry.mft_file_id as i64,
-                entry.parent_file_id as i64,
-                entry.rel_path,
-                entry.size_bytes as i64,
-                entry.mtime_ns,
-                entry.ext,
-                i64::from(entry.is_reparse_point),
-                want_excl,
-                now_iso,
-            ])?;
-            changed += 1;
+            for entry_idx in meta_only_indices {
+                let entry = &tier1.entries[entry_idx];
+                let want_excl = i64::from(entry.is_excluded);
+                if entry.is_excluded && existing.contains_key(&entry.rel_path) {
+                    Self::delete_document_rows(&tx, &entry.rel_path)?;
+                }
+                let mut inv_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO files_inventory(
+                        volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
+                        blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
+                        is_text_indexed, ocr_applied, indexed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', ?7, ?8, ?9, 0, 0, ?10)",
+                )?;
+                inv_stmt.execute(params![
+                    entry.volume_serial as i64,
+                    entry.mft_file_id as i64,
+                    entry.parent_file_id as i64,
+                    entry.rel_path,
+                    entry.size_bytes as i64,
+                    entry.mtime_ns,
+                    entry.ext,
+                    i64::from(entry.is_reparse_point),
+                    want_excl,
+                    now_iso,
+                ])?;
+                changed += 1;
+            }
+            tx.commit()?;
         }
 
         struct PreparedFileWork {
@@ -990,10 +1044,15 @@ impl IndexStore {
             })
         };
 
-        const SCAN_BATCH_SIZE: usize = 128;
+        const SCAN_BATCH_SIZE: usize = 64;
         let worker_count = opts.max_worker_threads.clamp(1, 4);
+        let mut was_cancelled = false;
 
         for batch in work_items.chunks(SCAN_BATCH_SIZE) {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                was_cancelled = true;
+                break;
+            }
             let prepared_batch: Vec<PreparedFileWork> = if worker_count > 1 && batch.len() >= 8 {
                 let chunk_sz = batch.len().div_ceil(worker_count);
                 let mut results: Vec<Result<Vec<PreparedFileWork>, IndexError>> = Vec::new();
@@ -1030,6 +1089,7 @@ impl IndexStore {
                 flat
             };
 
+            let tx = conn.transaction()?;
             for mut item in prepared_batch {
                 if item.skipped_lock {
                     runtime_skipped_locks += 1;
@@ -1071,7 +1131,15 @@ impl IndexStore {
                                     )?;
                                     Some(pages)
                                 }
-                                Err(_) => None,
+                                Err(_) => {
+                                    let _ = Self::save_cached_ocr_pages(
+                                        &tx,
+                                        &hashes.blake3,
+                                        &[],
+                                        &now_iso,
+                                    );
+                                    Some(Vec::new())
+                                }
                             }
                         } else {
                             None
@@ -1224,25 +1292,29 @@ impl IndexStore {
                     now_iso,
                 ])?;
             }
+            tx.commit()?;
         }
 
         let mut removed = 0usize;
-        for old_path in existing.keys() {
-            if !seen_paths.contains(old_path) {
-                removed += 1;
-                Self::delete_document_rows(&tx, old_path)?;
-                tx.execute(
-                    "DELETE FROM files_inventory WHERE rel_path = ?1",
-                    params![old_path],
-                )?;
+        if !was_cancelled {
+            let tx = conn.transaction()?;
+            for old_path in existing.keys() {
+                if !seen_paths.contains(old_path) {
+                    removed += 1;
+                    Self::delete_document_rows(&tx, old_path)?;
+                    tx.execute(
+                        "DELETE FROM files_inventory WHERE rel_path = ?1",
+                        params![old_path],
+                    )?;
+                }
             }
-        }
 
-        tx.execute(
-            "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('last_scan_at', ?1)",
-            params![now_iso],
-        )?;
-        tx.commit()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('last_scan_at', ?1)",
+                params![now_iso],
+            )?;
+            tx.commit()?;
+        }
         drop(conn);
 
         let db_size_kb = fs::metadata(&self.db_path)
@@ -1311,6 +1383,301 @@ impl IndexStore {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             fallback_note: tier1.fallback_note,
         })
+    }
+
+    pub fn build_drive_map_from_index(
+        &self,
+        subpath: &str,
+        top_n: usize,
+    ) -> Result<Option<DriveMapSummary>, IndexError> {
+        let t0 = Instant::now();
+        let (norm_sub, _) = safe_resolve_under_root(
+            &self.root,
+            subpath,
+            ResolveOptions {
+                allow_dot: true,
+                allow_internal: false,
+                allow_quarantine: false,
+            },
+        )?;
+        let conn = self.open_read_connection()?;
+        let total_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM files_inventory", [], |r| r.get(0))?;
+        if total_rows <= 0 {
+            return Ok(None);
+        }
+
+        let prefix = if norm_sub == "." {
+            String::new()
+        } else {
+            format!("{norm_sub}/")
+        };
+        let upper = if prefix.is_empty() {
+            String::new()
+        } else {
+            let mut u = prefix.clone();
+            u.pop();
+            u.push('0');
+            u
+        };
+
+        let mut total_files = 0usize;
+        let mut total_bytes = 0u64;
+        let mut excluded_files = 0usize;
+        let mut excluded_bytes = 0u64;
+        let mut doc_files = 0usize;
+        let mut folder_stats: HashMap<String, (usize, u64, usize, bool)> = HashMap::new();
+
+        {
+            let sql = if prefix.is_empty() {
+                "SELECT rel_path, ext, size_bytes, is_excluded FROM files_inventory"
+            } else {
+                "SELECT rel_path, ext, size_bytes, is_excluded FROM files_inventory WHERE rel_path >= ?1 AND rel_path < ?2"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mut accumulate = |rel_path: String, ext: String, size_bytes: u64, is_excluded: bool| {
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(size_bytes);
+                let mut is_doc = false;
+                if is_excluded {
+                    excluded_files += 1;
+                    excluded_bytes = excluded_bytes.saturating_add(size_bytes);
+                } else {
+                    let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+                    if ALLOWED_DOCUMENT_EXTENSIONS.contains(&clean.as_str()) {
+                        doc_files += 1;
+                        is_doc = true;
+                    }
+                }
+                let rest = if prefix.is_empty() {
+                    rel_path.as_str()
+                } else {
+                    rel_path.strip_prefix(&prefix).unwrap_or(rel_path.as_str())
+                };
+                let bucket = match rest.split_once('/') {
+                    Some((first, _)) => {
+                        if prefix.is_empty() {
+                            first.to_string()
+                        } else {
+                            format!("{prefix}{first}")
+                        }
+                    }
+                    None => {
+                        if norm_sub == "." {
+                            ".".to_string()
+                        } else {
+                            norm_sub.clone()
+                        }
+                    }
+                };
+                let slot = folder_stats.entry(bucket).or_insert((0, 0, 0, true));
+                slot.0 += 1;
+                slot.1 = slot.1.saturating_add(size_bytes);
+                if is_doc {
+                    slot.2 += 1;
+                }
+                if !is_excluded {
+                    slot.3 = false;
+                }
+            };
+            if prefix.is_empty() {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                })?;
+                for row in rows {
+                    let (rp, ext, sz, ex) = row?;
+                    accumulate(rp, ext, sz, ex);
+                }
+            } else {
+                let rows = stmt.query_map(params![prefix, upper], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                })?;
+                for row in rows {
+                    let (rp, ext, sz, ex) = row?;
+                    accumulate(rp, ext, sz, ex);
+                }
+            }
+        }
+        let scan_mode: String = conn
+            .query_row(
+                "SELECT scan_mode FROM drive_volumes ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "indexed_cache".to_string());
+        drop(conn);
+
+        if total_files == 0 {
+            return Ok(None);
+        }
+
+        let mut folders: Vec<FolderRollup> = folder_stats
+            .into_iter()
+            .map(|(folder, (file_count, tb, doc_count, is_excluded))| FolderRollup {
+                folder,
+                file_count,
+                total_bytes: tb,
+                doc_count,
+                is_excluded,
+            })
+            .collect();
+        folders.sort_by(|a, b| {
+            b.total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| a.folder.cmp(&b.folder))
+        });
+        folders.truncate(top_n.max(1));
+
+        Ok(Some(DriveMapSummary {
+            scan_mode: format!("{scan_mode} (cached)"),
+            total_files,
+            total_bytes,
+            excluded_files,
+            excluded_bytes,
+            doc_files,
+            folders,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            fallback_note: None,
+        }))
+    }
+
+    pub fn sync_moved_paths(&self, moves: &[(String, String)]) -> Result<(), IndexError> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.close_read_connection();
+        let mut conn = self.open_connection()?;
+        let now_iso = now_utc_iso();
+        let tx = conn.transaction()?;
+        for (old_rel, new_rel) in moves {
+            let norm_old = old_rel.replace('\\', "/");
+            let norm_new = new_rel.replace('\\', "/");
+            if norm_old == norm_new {
+                continue;
+            }
+            if norm_new.starts_with(".sbup_quarantine/") || norm_new.starts_with(".sbup/") {
+                Self::delete_document_rows(&tx, &norm_old)?;
+                let _ = tx.execute(
+                    "DELETE FROM files_inventory WHERE rel_path = ?1",
+                    params![norm_old],
+                );
+                continue;
+            }
+            let _ = tx.execute(
+                "DELETE FROM files_inventory WHERE rel_path = ?1",
+                params![norm_new],
+            );
+            let updated_inv = tx.execute(
+                "UPDATE files_inventory SET rel_path = ?1, indexed_at = ?2 WHERE rel_path = ?3",
+                params![norm_new, now_iso, norm_old],
+            )?;
+            let doc_row: Option<(String, String, i64, i64, String, String)> = tx
+                .query_row(
+                    "SELECT source_type, title, raw_bytes, clean_bytes, content_hash, summary_cache
+                     FROM documents WHERE doc_id = ?1",
+                    params![norm_old],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            if let Some((stype, title, raw_b, clean_b, chash, scache)) = doc_row {
+                let mut old_chunks = Vec::new();
+                {
+                    let mut cstmt = tx.prepare(
+                        "SELECT chunk_id, chunk_index, title, heading_path, text, char_count, token_count
+                         FROM chunks WHERE doc_id = ?1 ORDER BY chunk_index ASC",
+                    )?;
+                    let rows = cstmt.query_map(params![norm_old], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    })?;
+                    for r in rows {
+                        old_chunks.push(r?);
+                    }
+                }
+                let mut vec_map: HashMap<i64, Vec<u8>> = HashMap::new();
+                for (cid, ..) in &old_chunks {
+                    if let Some(blob) = tx
+                        .query_row(
+                            "SELECT embedding FROM chunks_vec WHERE chunk_id = ?1",
+                            params![cid],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        )
+                        .optional()?
+                    {
+                        vec_map.insert(*cid, blob);
+                    }
+                }
+                Self::delete_document_rows(&tx, &norm_old)?;
+                Self::delete_document_rows(&tx, &norm_new)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO documents(
+                        doc_id, source_path, source_type, title, raw_bytes, clean_bytes, content_hash, summary_cache, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![norm_new, norm_new, stype, title, raw_b, clean_b, chash, scache, now_iso],
+                )?;
+                for (old_cid, cidx, ctitle, hpath, ctext, cchars, ctoks) in old_chunks {
+                    tx.execute(
+                        "INSERT INTO chunks(doc_id, chunk_index, title, heading_path, text, char_count, token_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![norm_new, cidx, ctitle, hpath, ctext, cchars, ctoks],
+                    )?;
+                    let new_cid = tx.last_insert_rowid();
+                    if let Some(blob) = vec_map.remove(&old_cid) {
+                        tx.execute(
+                            "INSERT INTO chunks_vec(chunk_id, embedding) VALUES (?1, vec_int8(?2))",
+                            params![new_cid, blob],
+                        )?;
+                    }
+                }
+            }
+            if updated_inv == 0 {
+                if let Ok((_, abs)) =
+                    safe_resolve_under_root(&self.root, &norm_new, ResolveOptions::default())
+                {
+                    if let Ok(meta) = fs::metadata(&abs) {
+                        let ext = abs
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                            .unwrap_or_default();
+                        let mtime_ns = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as i64)
+                            .unwrap_or(0);
+                        tx.execute(
+                            "INSERT OR REPLACE INTO files_inventory(
+                                volume_serial, mft_file_id, parent_file_id, rel_path, size_bytes, mtime_ns,
+                                blake3, sha256, content_hash, ext, is_reparse_point, is_excluded,
+                                is_text_indexed, ocr_applied, indexed_at
+                             ) VALUES (0, 0, 0, ?1, ?2, ?3, '', '', '', ?4, 0, 0, 0, 0, ?5)",
+                            params![norm_new, meta.len() as i64, mtime_ns, ext, now_iso],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_or_compute_summary(
@@ -2096,6 +2463,14 @@ impl IndexStore {
         } else {
             format!("{norm_parent}/")
         };
+        let upper = if prefix.is_empty() {
+            String::new()
+        } else {
+            let mut u = prefix.clone();
+            u.pop();
+            u.push('0');
+            u
+        };
 
         let conn = self.open_read_connection()?;
         let mut dir_map: BTreeMap<String, (usize, u64, bool)> = BTreeMap::new();
@@ -2106,41 +2481,30 @@ impl IndexStore {
         {
             let sql = if prefix.is_empty() {
                 "SELECT rel_path, ext, size_bytes, mtime_ns, is_text_indexed, ocr_applied, is_excluded
-                 FROM files_inventory
-                 ORDER BY rel_path ASC"
+                 FROM files_inventory"
             } else {
                 "SELECT rel_path, ext, size_bytes, mtime_ns, is_text_indexed, ocr_applied, is_excluded
                  FROM files_inventory
-                 WHERE rel_path LIKE ?1
-                 ORDER BY rel_path ASC"
+                 WHERE rel_path >= ?1 AND rel_path < ?2"
             };
             let mut stmt = conn.prepare(sql)?;
-            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ScannedFileItemView> {
-                Ok(ScannedFileItemView {
-                    rel_path: r.get(0)?,
-                    ext: r.get(1)?,
-                    size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
-                    mtime_ns: r.get(3)?,
-                    is_text_indexed: r.get::<_, i64>(4)? != 0,
-                    ocr_applied: r.get::<_, i64>(5)? != 0,
-                    is_excluded: r.get::<_, i64>(6)? != 0,
-                })
-            };
-
-            let mut handle_item = |item: ScannedFileItemView| {
-                if !include_excluded && item.is_excluded {
-                    return;
+            let mut handle_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+                let is_excluded = r.get::<_, i64>(6)? != 0;
+                if !include_excluded && is_excluded {
+                    return Ok(());
                 }
+                let rel_path: String = r.get(0)?;
                 let rest = if prefix.is_empty() {
-                    item.rel_path.as_str()
-                } else if let Some(stripped) = item.rel_path.strip_prefix(&prefix) {
+                    rel_path.as_str()
+                } else if let Some(stripped) = rel_path.strip_prefix(&prefix) {
                     stripped
                 } else {
-                    return;
+                    return Ok(());
                 };
                 if rest.is_empty() {
-                    return;
+                    return Ok(());
                 }
+                let size_bytes = r.get::<_, i64>(2)?.max(0) as u64;
                 if let Some((child_dir, _)) = rest.split_once('/') {
                     let child_rel = if prefix.is_empty() {
                         child_dir.to_string()
@@ -2149,26 +2513,36 @@ impl IndexStore {
                     };
                     let entry = dir_map.entry(child_rel).or_insert((0, 0, true));
                     entry.0 += 1;
-                    entry.1 = entry.1.saturating_add(item.size_bytes);
-                    if !item.is_excluded {
+                    entry.1 = entry.1.saturating_add(size_bytes);
+                    if !is_excluded {
                         entry.2 = false;
                     }
                 } else {
                     total_direct += 1;
                     if direct_files.len() < DIRECT_FILE_CAP {
-                        direct_files.push(item);
+                        direct_files.push(ScannedFileItemView {
+                            rel_path,
+                            ext: r.get(1)?,
+                            size_bytes,
+                            mtime_ns: r.get(3)?,
+                            is_text_indexed: r.get::<_, i64>(4)? != 0,
+                            ocr_applied: r.get::<_, i64>(5)? != 0,
+                            is_excluded,
+                        });
                     }
                 }
+                Ok(())
             };
 
             if prefix.is_empty() {
-                for row in stmt.query_map([], map_row)? {
-                    handle_item(row?);
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    handle_row(row)?;
                 }
             } else {
-                let like_pat = format!("{prefix}%");
-                for row in stmt.query_map(params![like_pat], map_row)? {
-                    handle_item(row?);
+                let mut rows = stmt.query(params![prefix, upper])?;
+                while let Some(row) = rows.next()? {
+                    handle_row(row)?;
                 }
             }
         }

@@ -186,6 +186,7 @@ fn sprint3_5_exif_events_sidecar_lockstep_bundles_and_nondocs() {
                 top_level_only: false,
                 protect_bundles: true,
                 include_code_and_data: false,
+                skip_refresh_if_indexed: false,
                 media: MediaSortOptions {
                     group_events: true,
                     event_gap_hours: 4,
