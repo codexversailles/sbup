@@ -14,6 +14,7 @@ export interface WorkspaceStatusView {
   db_size_bytes: number;
   has_brain: boolean;
   has_base_router: boolean;
+  embedder_mode?: string;
   personal_folder_count: number;
   turbo_helper_available: boolean;
   use_app_data_db: boolean;
@@ -130,11 +131,57 @@ export interface DriveMapState {
   fallback_note: string | null;
 }
 
+export interface FolderChildDirView {
+  rel_path: string;
+  name: string;
+  file_count: number;
+  total_bytes: number;
+  is_excluded: boolean;
+}
+
+export interface ScannedFileItemView {
+  rel_path: string;
+  ext: string;
+  size_bytes: number;
+  mtime_ns: number;
+  is_text_indexed: boolean;
+  ocr_applied: boolean;
+  is_excluded: boolean;
+}
+
+export interface FilePreviewView {
+  rel_path: string;
+  abs_path: string;
+  ext: string;
+  size_bytes: number;
+  mtime_ns: number;
+  preview_kind: 'text' | 'document' | 'ocr' | 'image' | 'binary' | string;
+  content: string;
+  image_data_url: string | null;
+  summary_sentences: string[];
+  truncated: boolean;
+  total_chars: number;
+  ocr_applied: boolean;
+  is_text_indexed: boolean;
+}
+
+export interface RustErrorLogEntry {
+  id: number;
+  timestamp_ms: number;
+  source: string;
+  command: string;
+  message: string;
+}
+
 export type EngineCommand =
   | { OpenWorkspace: { root: string; use_app_data_db: boolean; use_turbo_ntfs: boolean } }
   | 'GetWorkspaceStatus'
+  | { FastScanRoot: { root: string; use_turbo_ntfs: boolean } }
   | { ScanRoot: { root: string; use_turbo_ntfs: boolean } }
   | { GetDriveMap: { subpath: string; use_turbo_ntfs: boolean } }
+  | { ListScannedFiles: { subpath: string; filter: string | null; offset: number; limit: number } }
+  | { ListFolderChildren: { parent_rel_path: string; include_excluded: boolean } }
+  | { PreviewFile: { rel_path: string; max_chars: number } }
   | { Search: { query: string; date_from: string | null; date_to: string | null; ext: string | null; top_k: number } }
   | { ExecuteCommandPreview: { text: string } }
   | {

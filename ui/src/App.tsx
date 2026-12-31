@@ -6,43 +6,183 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
   ExternalLink,
+  FileCode,
   FileSearch,
   FileText,
   Folder,
   FolderKanban,
   FolderOpen,
+  FolderSearch,
   HardDrive,
-  History,
+  Image as ImageIcon,
   Layers,
   Lock,
+  Monitor,
   PanelLeft,
   PanelRight,
   Plus,
   RefreshCw,
   RotateCcw,
-  Settings,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
   X,
 } from 'lucide-react';
-import { dispatchCommand, pickFolder } from './bridge';
+import {
+  checkNtfsHelper,
+  clearRustErrorLogs,
+  dispatchCommand,
+  getDefaultScanRoot,
+  getRustErrorLogs,
+  loadUiSession,
+  onRustErrorLogged,
+  pathExists,
+  pickFolder,
+  saveUiSession,
+  startNtfsHelper,
+} from './bridge';
 import type {
   CommandPreviewState,
   DedupPreviewState,
   DriveMapState,
   DryRunManifestV2,
   ExtendedSortState,
+  FilePreviewView,
+  FolderChildDirView,
   JournalTxView,
   PlannedOperationV2,
+  RustErrorLogEntry,
+  ScannedFileItemView,
   SearchHitView,
   SortModeDto,
   UiPrefs,
   WorkspaceStatusView,
 } from './types';
 
-type InspectorTab = 'workspace' | 'undo' | 'settings';
+type InspectorTab = 'files' | 'workspace' | 'undo' | 'settings';
+
+const SESSION_STORAGE_KEY = 'sbup_ui_session_v1';
+const MAX_SAVED_MESSAGES = 120;
+const FILES_PAGE_SIZE = 2500;
+
+interface FolderChildrenCacheEntry {
+  folders: FolderChildDirView[];
+  files: ScannedFileItemView[];
+  total_files_in_dir: number;
+}
+
+interface FolderTreeNode {
+  path: string;
+  name: string;
+  folders: FolderTreeNode[];
+  files: ScannedFileItemView[];
+  totalFiles: number;
+}
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+function ancestorFolderPaths(relPath: string): string[] {
+  const norm = normalizeRelPath(relPath);
+  if (!norm || norm === '.') return [];
+  const parts = norm.split('/').filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    out.push(parts.slice(0, i + 1).join('/'));
+  }
+  return out;
+}
+
+function buildFolderTree(
+  files: ScannedFileItemView[],
+  focusRelPath: string | null
+): FolderTreeNode {
+  const root: FolderTreeNode = {
+    path: '.',
+    name: '',
+    folders: [],
+    files: [],
+    totalFiles: 0,
+  };
+  const dirIndex = new Map<string, FolderTreeNode>();
+  dirIndex.set('.', root);
+
+  const ensureDir = (dirPath: string): FolderTreeNode => {
+    const existing = dirIndex.get(dirPath);
+    if (existing) return existing;
+    const parts = dirPath.split('/').filter(Boolean);
+    let parent = root;
+    let curPath = '';
+    for (const part of parts) {
+      curPath = curPath ? `${curPath}/${part}` : part;
+      let child = dirIndex.get(curPath);
+      if (!child) {
+        child = { path: curPath, name: part, folders: [], files: [], totalFiles: 0 };
+        dirIndex.set(curPath, child);
+        parent.folders.push(child);
+      }
+      parent = child;
+    }
+    return parent;
+  };
+
+  const seenPaths = new Set<string>();
+  const insertFile = (item: ScannedFileItemView) => {
+    const norm = normalizeRelPath(item.rel_path);
+    if (!norm || seenPaths.has(norm)) return;
+    seenPaths.add(norm);
+    const parentPath = dirname(norm);
+    const parent = parentPath === '.' ? root : ensureDir(parentPath);
+    parent.files.push({ ...item, rel_path: norm });
+  };
+
+  for (const f of files) {
+    insertFile(f);
+  }
+  if (focusRelPath) {
+    const normFocus = normalizeRelPath(focusRelPath);
+    if (normFocus && !seenPaths.has(normFocus)) {
+      const dotIdx = normFocus.lastIndexOf('.');
+      const ext = dotIdx > normFocus.lastIndexOf('/') ? normFocus.slice(dotIdx + 1) : '';
+      insertFile({
+        rel_path: normFocus,
+        ext,
+        size_bytes: 0,
+        mtime_ns: 0,
+        is_text_indexed: false,
+        ocr_applied: false,
+        is_excluded: false,
+      });
+    }
+  }
+
+  const finalize = (node: FolderTreeNode): number => {
+    node.folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    node.files.sort((a, b) =>
+      basename(a.rel_path).localeCompare(basename(b.rel_path), undefined, { sensitivity: 'base' })
+    );
+    let count = node.files.length;
+    for (const child of node.folders) {
+      count += finalize(child);
+    }
+    node.totalFiles = count;
+    return count;
+  };
+  finalize(root);
+  return root;
+}
+
+interface PersistedSession {
+  version: number;
+  lastRoot: string | null;
+  messages: ChatMessage[];
+  prefs?: UiPrefs;
+}
 
 type ChatMessage =
   | {
@@ -73,12 +213,12 @@ interface FolderTransferGroup {
   folderName: string;
   parentPath: string;
   opKind: PlannedOperationV2['op'];
-  files: { name: string; fromPath: string; sizeBytes: number }[];
+  files: { name: string; relPath: string; fromPath: string; sizeBytes: number }[];
   totalBytes: number;
 }
 
 const DEFAULT_PREFS: UiPrefs = {
-  turbo_ntfs_enabled: false,
+  turbo_ntfs_enabled: true,
   ocr_enabled: true,
   max_worker_threads: 4,
   max_ram_mb: 600,
@@ -122,6 +262,7 @@ function groupManifestByDestination(manifest: DryRunManifestV2): FolderTransferG
     const existing = map.get(key);
     const fileEntry = {
       name: basename(op.old_rel_path),
+      relPath: op.old_rel_path,
       fromPath: dirname(op.old_rel_path),
       sizeBytes: op.size_bytes,
     };
@@ -166,8 +307,22 @@ function describePlan(plan: Record<string, unknown>): string {
       return 'Duplicate scan complete';
     case 'propose_undo':
       return `Ready to undo (${String(args.target ?? 'last')})`;
-    case 'ask_user':
+    case 'ask_user': {
+      const reason = String(args.reason ?? '');
+      if (reason === 'low_confidence') return 'Could you clarify that command?';
+      if (reason === 'ambiguous_file') return 'Which exact file did you mean?';
+      if (reason === 'missing_destination') return 'Where should I move that file?';
+      if (reason === 'missing_file') return 'Could not find that file';
       return 'Need a quick clarification';
+    }
+    case 'chat_reply': {
+      const intent = String(args.intent ?? '');
+      if (intent === 'greeting') return 'Hey there';
+      if (intent === 'capabilities') return 'What Sbup can do offline';
+      if (intent === 'thanks') return 'You are welcome';
+      if (intent === 'goodbye') return 'See you later';
+      return 'Sbup Assistant';
+    }
     case 'cannot_answer':
       return 'Action blocked for safety';
     default:
@@ -175,10 +330,38 @@ function describePlan(plan: Record<string, unknown>): string {
   }
 }
 
+function formatMtime(mtimeNs: number): string {
+  if (!mtimeNs || mtimeNs <= 0) return '';
+  const ms = Math.floor(mtimeNs / 1_000_000);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  return new Date(ms).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function parsePersistedSession(raw: string | null): PersistedSession | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedSession>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const msgs = Array.isArray(parsed.messages)
+      ? (parsed.messages as ChatMessage[]).filter(
+          (m) => m && typeof m.id === 'string' && (m.role === 'user' || m.role === 'assistant')
+        )
+      : [];
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      lastRoot: typeof parsed.lastRoot === 'string' && parsed.lastRoot.trim() ? parsed.lastRoot : null,
+      messages: msgs.slice(-MAX_SAVED_MESSAGES),
+      prefs: parsed.prefs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('workspace');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
   const [status, setStatus] = useState<WorkspaceStatusView>({
     root: null,
     indexed_files: 0,
@@ -192,6 +375,7 @@ export default function App() {
   });
   const [prefsDraft, setPrefsDraft] = useState<UiPrefs>(DEFAULT_PREFS);
   const [busy, setBusy] = useState<string | null>(null);
+  const [autoScanNote, setAutoScanNote] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
@@ -203,10 +387,34 @@ export default function App() {
   const [splitRaw, setSplitRaw] = useState(false);
   const [reviewTargets, setReviewTargets] = useState<Record<string, string>>({});
   const [journal, setJournal] = useState<JournalTxView[]>([]);
+  const [scannedFiles, setScannedFiles] = useState<ScannedFileItemView[]>([]);
+  const [scannedTotal, setScannedTotal] = useState(0);
+  const [dirChildrenCache, setDirChildrenCache] = useState<
+    Record<string, FolderChildrenCacheEntry>
+  >({});
+  const [includeExcludedTree, setIncludeExcludedTree] = useState(false);
+  const [filesSubpath, setFilesSubpath] = useState('.');
+  const [filesFilter, setFilesFilter] = useState('');
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [expandedTreeDirs, setExpandedTreeDirs] = useState<Record<string, boolean>>({});
+  const [hoveredRelPath, setHoveredRelPath] = useState<string | null>(null);
+  const [ntfsActive, setNtfsActive] = useState(false);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [rustErrors, setRustErrors] = useState<RustErrorLogEntry[]>([]);
+  const [previewFile, setPreviewFile] = useState<FilePreviewView | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
+  const [timelineOverflow, setTimelineOverflow] = useState({ top: false, bottom: false });
 
   const inputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const previewDialogRef = useRef<HTMLDialogElement>(null);
   const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const treeFileRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const sessionLoadedRef = useRef(false);
+  const latestPayloadRef = useRef<string | null>(null);
 
   const pushMsg = (msg: ChatMessage) => {
     setMessages((prev) => [...prev, msg]);
@@ -216,20 +424,401 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, busy]);
 
+  const refreshErrorLogs = async () => {
+    try {
+      const logs = await getRustErrorLogs();
+      setRustErrors(logs);
+    } catch {
+      void 0;
+    }
+  };
+
   useEffect(() => {
-    void (async () => {
-      const ev = await dispatchCommand('GetWorkspaceStatus');
-      if ('WorkspaceStatus' in ev) {
-        const st = ev.WorkspaceStatus as WorkspaceStatusView;
+    void refreshErrorLogs();
+    return onRustErrorLogged(() => {
+      void refreshErrorLogs();
+    });
+  }, []);
+
+  const loadFolderChildren = async (parentRelPath: string, includeExcl = includeExcludedTree) => {
+    const key = parentRelPath.trim() || '.';
+    const ev = await dispatchCommand({
+      ListFolderChildren: {
+        parent_rel_path: key,
+        include_excluded: includeExcl,
+      },
+    });
+    if ('FolderChildrenReady' in ev) {
+      const res = ev.FolderChildrenReady as {
+        parent_rel_path: string;
+        folders: FolderChildDirView[];
+        files: ScannedFileItemView[];
+        total_files_in_dir: number;
+      };
+      setDirChildrenCache((prev) => ({
+        ...prev,
+        [key]: {
+          folders: res.folders,
+          files: res.files,
+          total_files_in_dir: res.total_files_in_dir,
+        },
+      }));
+    }
+  };
+
+  const loadScannedFiles = async (
+    subpath: string,
+    filterText: string,
+    offset = 0,
+    append = false
+  ) => {
+    setFilesLoading(true);
+    try {
+      if (!filterText.trim() && offset === 0 && !append) {
+        setDirChildrenCache({});
+        await loadFolderChildren(subpath || '.', includeExcludedTree);
+      }
+      if (filterText.trim()) {
+        const ev = await dispatchCommand({
+          ListScannedFiles: {
+            subpath,
+            filter: filterText.trim(),
+            offset,
+            limit: FILES_PAGE_SIZE,
+          },
+        });
+        if ('ScannedFilesList' in ev) {
+          const res = ev.ScannedFilesList as {
+            subpath: string;
+            total_count: number;
+            files: ScannedFileItemView[];
+          };
+          setScannedTotal(res.total_count);
+          setScannedFiles((prev) => (append ? [...prev, ...res.files] : res.files));
+        }
+      } else {
+        setScannedFiles([]);
+        setScannedTotal(0);
+      }
+    } finally {
+      setFilesLoading(false);
+    }
+  };
+
+  const openAndScanRoot = async (
+    targetRoot: string,
+    turboEnabled: boolean,
+    opts?: { silentChat?: boolean; label?: string }
+  ) => {
+    setBusy(opts?.label ?? 'Scanning folder structure...');
+    try {
+      const openEv = await dispatchCommand({
+        OpenWorkspace: {
+          root: targetRoot,
+          use_app_data_db: true,
+          use_turbo_ntfs: turboEnabled,
+        },
+      });
+      if ('WorkspaceStatus' in openEv) {
+        const st = openEv.WorkspaceStatus as WorkspaceStatusView;
         setStatus(st);
         setPrefsDraft(st.prefs);
+      } else if ('Error' in openEv) {
+        setAutoScanNote(`Scan error: ${String(openEv.Error)}`);
+        return;
       }
-      const j = await dispatchCommand({ ListJournal: { limit: 100 } });
-      if ('JournalHistory' in j) {
-        setJournal((j.JournalHistory as { entries: JournalTxView[] }).entries);
+      const fastEv = await dispatchCommand({
+        FastScanRoot: { root: targetRoot, use_turbo_ntfs: turboEnabled },
+      });
+      if ('ScanProgress' in fastEv) {
+        const sp = fastEv.ScanProgress as { files_seen: number; mode: string; elapsed_ms: number };
+        await refreshStatus();
+        await refreshJournal();
+        setFilesSubpath('.');
+        await loadScannedFiles('.', '', 0, false);
+        const fastTime =
+          sp.elapsed_ms >= 1000
+            ? `${(sp.elapsed_ms / 1000).toFixed(1)} s`
+            : `${sp.elapsed_ms.toFixed(0)} ms`;
+        setAutoScanNote(`Mapped ${sp.files_seen.toLocaleString()} files in ${fastTime} · indexing text...`);
+        setBusy(null);
+
+        const deepEv = await dispatchCommand({
+          ScanRoot: { root: targetRoot, use_turbo_ntfs: turboEnabled },
+        });
+        if ('ScanProgress' in deepEv) {
+          const dp = deepEv.ScanProgress as { files_seen: number; mode: string; elapsed_ms: number };
+          await refreshStatus();
+          await loadScannedFiles('.', '', 0, false);
+          const deepTime =
+            dp.elapsed_ms >= 1000
+              ? `${(dp.elapsed_ms / 1000).toFixed(1)} s`
+              : `${dp.elapsed_ms.toFixed(0)} ms`;
+          setAutoScanNote(`Indexed ${dp.files_seen.toLocaleString()} files (${dp.mode}) in ${deepTime}`);
+          if (!opts?.silentChat) {
+            pushMsg({
+              id: makeId(),
+              role: 'assistant',
+              time: nowClock(),
+              tone: 'ok',
+              title: `Workspace ready: ${basename(targetRoot) || targetRoot}`,
+              subtitle: `Mapped ${sp.files_seen.toLocaleString()} files in ${fastTime} and indexed contents in ${deepTime} (${dp.mode}).`,
+            });
+          }
+        }
+      } else if ('Error' in fastEv) {
+        setAutoScanNote(`Scan error: ${String(fastEv.Error)}`);
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      let saved: PersistedSession | null = null;
+      try {
+        const diskRaw = await loadUiSession();
+        saved = parsePersistedSession(diskRaw);
+      } catch {
+        saved = null;
+      }
+      if (!saved) {
+        try {
+          saved = parsePersistedSession(window.localStorage.getItem(SESSION_STORAGE_KEY));
+        } catch {
+          saved = null;
+        }
+      }
+      if (!active) return;
+
+      let effectivePrefs = DEFAULT_PREFS;
+      const hadSavedMessages = Boolean(saved && saved.messages.length > 0);
+      if (saved) {
+        if (saved.messages.length > 0) {
+          setMessages(saved.messages);
+        }
+        if (saved.prefs) {
+          effectivePrefs = { ...DEFAULT_PREFS, ...saved.prefs };
+          setPrefsDraft(effectivePrefs);
+          await dispatchCommand({ UpdatePrefs: effectivePrefs });
+        }
+      }
+      sessionLoadedRef.current = true;
+
+      let startupRoot: string | null = null;
+      if (saved?.lastRoot) {
+        try {
+          if (await pathExists(saved.lastRoot)) {
+            startupRoot = saved.lastRoot;
+          }
+        } catch {
+          startupRoot = null;
+        }
+      }
+      if (!startupRoot) {
+        try {
+          startupRoot = await getDefaultScanRoot();
+        } catch {
+          startupRoot = null;
+        }
+      }
+      if (!active) return;
+
+      if (effectivePrefs.turbo_ntfs_enabled) {
+        try {
+          const state = await startNtfsHelper();
+          if (active) setNtfsActive(state === 'running' || state === 'started');
+        } catch {
+          if (active) setNtfsActive(false);
+        }
+      } else {
+        try {
+          const alive = await checkNtfsHelper();
+          if (active) setNtfsActive(alive);
+        } catch {
+          if (active) setNtfsActive(false);
+        }
+      }
+
+      if (startupRoot) {
+        await openAndScanRoot(startupRoot, effectivePrefs.turbo_ntfs_enabled, {
+          silentChat: hadSavedMessages,
+          label: `Scanning ${basename(startupRoot) || startupRoot}...`,
+        });
+      } else {
+        await refreshStatus();
+        await refreshJournal();
       }
     })();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  useEffect(() => {
+    if (!sessionLoadedRef.current) return;
+    const payload: PersistedSession = {
+      version: 1,
+      lastRoot: status.root,
+      messages: messages.slice(-MAX_SAVED_MESSAGES),
+      prefs: status.prefs,
+    };
+    const serialized = JSON.stringify(payload);
+    latestPayloadRef.current = serialized;
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, serialized);
+    } catch {
+      void 0;
+    }
+    const timer = window.setTimeout(() => {
+      void saveUiSession(serialized).catch(() => undefined);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [messages, status.root, status.prefs]);
+
+  useEffect(() => {
+    const flushSession = () => {
+      const payload = latestPayloadRef.current;
+      if (!payload) return;
+      try {
+        window.localStorage.setItem(SESSION_STORAGE_KEY, payload);
+      } catch {
+        void 0;
+      }
+      void saveUiSession(payload).catch(() => undefined);
+    };
+    window.addEventListener('beforeunload', flushSession);
+    window.addEventListener('pagehide', flushSession);
+    return () => {
+      window.removeEventListener('beforeunload', flushSession);
+      window.removeEventListener('pagehide', flushSession);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!status.root) return;
+    const timer = window.setTimeout(() => {
+      void loadScannedFiles(filesSubpath, filesFilter, 0, false);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [filesFilter, filesSubpath, status.root, includeExcludedTree]);
+
+  useEffect(() => {
+    if (!hoveredRelPath) return;
+    const norm = normalizeRelPath(hoveredRelPath);
+    const ancestors = ancestorFolderPaths(norm);
+    if (ancestors.length > 0) {
+      setExpandedTreeDirs((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const dir of ancestors) {
+          if (!next[dir]) {
+            next[dir] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      if (!filesFilter.trim() && status.root) {
+        const missing = ancestors.filter((d) => !dirChildrenCache[d]);
+        if (missing.length > 0) {
+          void Promise.all(missing.map((d) => loadFolderChildren(d, includeExcludedTree)));
+        }
+      }
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const node = treeFileRefs.current[norm];
+      if (node) {
+        node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [hoveredRelPath, dirChildrenCache]);
+
+  useEffect(() => {
+    const dialog = previewDialogRef.current;
+    if (!dialog) return;
+    const onClose = () => {
+      dialog.returnValue = '';
+      setPreviewFile(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      setCopiedPreview(false);
+    };
+    dialog.addEventListener('close', onClose);
+
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const isOutside = (e: PointerEvent) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      const onDown = (e: PointerEvent) => {
+        pressedOutside = isOutside(e);
+      };
+      const onUp = (e: PointerEvent) => {
+        if (pressedOutside && isOutside(e)) {
+          dialog.close();
+        }
+      };
+      dialog.addEventListener('pointerdown', onDown);
+      dialog.addEventListener('pointerup', onUp);
+      return () => {
+        dialog.removeEventListener('close', onClose);
+        dialog.removeEventListener('pointerdown', onDown);
+        dialog.removeEventListener('pointerup', onUp);
+      };
+    }
+    return () => {
+      dialog.removeEventListener('close', onClose);
+    };
+  }, []);
+
+  const openFilePreview = async (relPath: string) => {
+    setPreviewError(null);
+    setPreviewFile(null);
+    setPreviewLoading(true);
+    setCopiedPreview(false);
+    const dialog = previewDialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+    try {
+      const ev = await dispatchCommand({
+        PreviewFile: { rel_path: relPath, max_chars: 24000 },
+      });
+      if ('FilePreviewReady' in ev) {
+        setPreviewFile(ev.FilePreviewReady as FilePreviewView);
+      } else if ('Error' in ev) {
+        setPreviewError(String(ev.Error));
+      }
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const closeFilePreview = () => {
+    const dialog = previewDialogRef.current;
+    if (dialog?.open) {
+      dialog.close();
+    }
+  };
+
+  const handleScanComputer = async () => {
+    try {
+      const pcRoot = await getDefaultScanRoot();
+      await openAndScanRoot(pcRoot, status.prefs.turbo_ntfs_enabled, {
+        silentChat: false,
+        label: 'Scanning your computer...',
+      });
+    } catch (err) {
+      setAutoScanNote(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -271,39 +860,10 @@ export default function App() {
   const handleChooseFolder = async () => {
     const picked = await pickFolder();
     if (!picked) return;
-    setBusy('Opening folder...');
-    try {
-      const openEv = await dispatchCommand({
-        OpenWorkspace: {
-          root: picked,
-          use_app_data_db: true,
-          use_turbo_ntfs: status.prefs.turbo_ntfs_enabled,
-        },
-      });
-      if ('WorkspaceStatus' in openEv) {
-        const st = openEv.WorkspaceStatus as WorkspaceStatusView;
-        setStatus(st);
-        setPrefsDraft(st.prefs);
-      }
-      setBusy('Scanning folder...');
-      const scanEv = await dispatchCommand({
-        ScanRoot: { root: picked, use_turbo_ntfs: status.prefs.turbo_ntfs_enabled },
-      });
-      if ('ScanProgress' in scanEv) {
-        const sp = scanEv.ScanProgress as { files_seen: number; mode: string; elapsed_ms: number };
-        await refreshStatus();
-        pushMsg({
-          id: makeId(),
-          role: 'assistant',
-          time: nowClock(),
-          tone: 'ok',
-          title: `Workspace ready: ${basename(picked)}`,
-          subtitle: `Scanned ${sp.files_seen.toLocaleString()} files (${sp.mode}) in ${sp.elapsed_ms.toFixed(1)} ms at ${picked}.`,
-        });
-      }
-    } finally {
-      setBusy(null);
-    }
+    await openAndScanRoot(picked, status.prefs.turbo_ntfs_enabled, {
+      silentChat: false,
+      label: `Scanning ${basename(picked) || picked}...`,
+    });
   };
 
   const runSortInChat = async (modeOverride?: SortModeDto) => {
@@ -471,7 +1031,14 @@ export default function App() {
       if ('CommandPreviewReady' in ev) {
         const cp = ev.CommandPreviewReady as CommandPreviewState;
         const tool = String(cp.plan.tool ?? '');
-        const tone = tool === 'cannot_answer' ? 'err' : tool === 'ask_user' ? 'warn' : 'default';
+        const tone =
+          tool === 'cannot_answer'
+            ? 'err'
+            : tool === 'ask_user'
+              ? 'warn'
+              : tool === 'chat_reply'
+                ? 'ok'
+                : 'default';
         pushMsg({
           id: makeId(),
           role: 'assistant',
@@ -522,6 +1089,7 @@ export default function App() {
         );
         await refreshJournal();
         await refreshStatus();
+        await loadScannedFiles(filesSubpath, filesFilter, 0, false);
       } else if ('Error' in ev) {
         pushMsg({
           id: makeId(),
@@ -552,6 +1120,7 @@ export default function App() {
         }
         await refreshJournal();
         await refreshStatus();
+        await loadScannedFiles(filesSubpath, filesFilter, 0, false);
       }
     } finally {
       setBusy(null);
@@ -713,19 +1282,43 @@ export default function App() {
                   <div className="scroller max-h-56 space-y-1 overflow-y-auto pr-1">
                     {grp.files.map((f, fIdx) => (
                       <div
-                        key={`${f.name}_${fIdx}`}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-xs"
+                        key={`${f.relPath}_${fIdx}`}
+                        onMouseEnter={() => setHoveredRelPath(f.relPath)}
+                        onMouseLeave={() =>
+                          setHoveredRelPath((cur) => (cur === f.relPath ? null : cur))
+                        }
+                        className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                          hoveredRelPath === f.relPath
+                            ? 'bg-sky-500/18 ring-1 ring-sky-400/50'
+                            : 'bg-white/[0.03] hover:bg-white/[0.06]'
+                        }`}
                       >
-                        <div className="flex min-w-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void openFilePreview(f.relPath)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          title={`Preview ${f.relPath}`}
+                        >
                           <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400/80" strokeWidth={1.75} />
-                          <span className="truncate font-mono text-slate-200">{f.name}</span>
+                          <span className="truncate font-mono text-slate-200 hover:text-sky-300">{f.name}</span>
                           <span className="hidden truncate text-[11px] text-slate-500 sm:inline">
                             from {f.fromPath}/
                           </span>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="tabular-nums text-[11px] text-slate-400">
+                            {formatBytes(f.sizeBytes)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void openFilePreview(f.relPath)}
+                            className="tactile rounded-md bg-white/[0.06] p-1 text-slate-300 hover:bg-sky-500/20 hover:text-sky-200"
+                            title="Preview contents"
+                            aria-label={`Preview ${f.name}`}
+                          >
+                            <Eye className="h-3 w-3" strokeWidth={1.75} />
+                          </button>
                         </div>
-                        <span className="shrink-0 tabular-nums text-[11px] text-slate-400">
-                          {formatBytes(f.sizeBytes)}
-                        </span>
                       </div>
                     ))}
                   </div>
@@ -777,11 +1370,100 @@ export default function App() {
   };
 
   const userMessages = messages.filter((m): m is Extract<ChatMessage, { role: 'user' }> => m.role === 'user');
+  const timelineMessages = [...userMessages].reverse();
+
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    el.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [userMessages.length]);
+
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const syncFade = () => {
+      const hasMoreStart = el.scrollTop > 4;
+      const hasMoreEnd = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+      setTimelineOverflow({ top: hasMoreStart, bottom: hasMoreEnd });
+      if (typeof CSS === 'undefined' || !CSS.supports('animation-timeline', 'scroll()')) {
+        el.classList.toggle('more-start', hasMoreStart);
+        el.classList.toggle('more-end', hasMoreEnd);
+      }
+    };
+    syncFade();
+    el.addEventListener('scroll', syncFade, { passive: true });
+    const ro = new ResizeObserver(syncFade);
+    ro.observe(el);
+    return () => {
+      el.removeEventListener('scroll', syncFade);
+      ro.disconnect();
+    };
+  }, [timelineMessages.length, sidebarOpen]);
+
+  const renderLazyFileLeaf = (
+    f: ScannedFileItemView,
+    depth: number,
+    normHover: string | null
+  ) => {
+    const normPath = normalizeRelPath(f.rel_path);
+    const isHovered = normHover === normPath;
+    const isImg = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(f.ext.toLowerCase());
+    const isCode = ['ts', 'tsx', 'js', 'py', 'rs', 'json', 'md', 'html', 'css'].includes(
+      f.ext.toLowerCase()
+    );
+
+    return (
+      <button
+        key={`file:${normPath}`}
+        ref={(el) => {
+          treeFileRefs.current[normPath] = el;
+        }}
+        type="button"
+        onClick={() => void openFilePreview(normPath)}
+        style={{ paddingLeft: `${depth * 12 + 22}px` }}
+        className={`tactile group flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left text-[11px] transition-colors ${
+          isHovered
+            ? 'bg-sky-500/25 font-medium text-white ring-1 ring-sky-400/75'
+            : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
+        }`}
+        title={`Click to preview ${normPath}`}
+      >
+        {isImg ? (
+          <ImageIcon
+            className={`h-3.5 w-3.5 shrink-0 ${isHovered ? 'text-sky-200' : 'text-slate-400'}`}
+            strokeWidth={1.75}
+          />
+        ) : isCode ? (
+          <FileCode
+            className={`h-3.5 w-3.5 shrink-0 ${isHovered ? 'text-sky-200' : 'text-slate-400'}`}
+            strokeWidth={1.75}
+          />
+        ) : (
+          <FileText
+            className={`h-3.5 w-3.5 shrink-0 ${isHovered ? 'text-sky-200' : 'text-sky-400/75'}`}
+            strokeWidth={1.75}
+          />
+        )}
+        <span className="min-w-0 flex-1 truncate font-mono">{basename(normPath)}</span>
+        {f.ocr_applied && (
+          <span className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] text-amber-200">
+            OCR
+          </span>
+        )}
+        <Eye
+          className={`h-3 w-3 shrink-0 ${
+            isHovered ? 'text-sky-200' : 'text-slate-600 opacity-0 group-hover:opacity-100'
+          }`}
+          strokeWidth={1.75}
+        />
+      </button>
+    );
+  };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#090b10] text-[#eceef2]">
+    <div className="app-canvas flex h-screen w-screen overflow-hidden text-[#eceef2]">
       {sidebarOpen && (
-        <aside className="flex w-60 shrink-0 flex-col bg-[#0e1118]">
+        <aside className="sidebar-surface flex w-60 shrink-0 flex-col">
           <div className="flex items-center justify-between px-3.5 py-3.5">
             <div className="flex items-center gap-2">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
@@ -795,7 +1477,7 @@ export default function App() {
                 setActiveSummary(null);
               }}
               className="tactile flex items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-1 text-xs font-medium text-slate-200 hover:bg-white/[0.12]"
-              title="New session"
+              title="Start a fresh session"
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
               New
@@ -803,40 +1485,51 @@ export default function App() {
           </div>
 
           <div className="px-3 pb-3">
-            <div className="rounded-xl bg-[#141824] p-2.5">
+            <div className="rounded-xl bg-[#0e121b] p-2.5">
               <div className="flex items-center justify-between text-[11px] text-slate-400">
                 <span>Workspace</span>
-                <span className="tabular-nums text-slate-500">
+                <span className="tabular-nums text-slate-400">
                   {status.indexed_files.toLocaleString()} files
                 </span>
               </div>
               <div
                 className="mt-1 truncate text-xs font-medium text-white"
-                title={status.root ?? 'No folder selected'}
+                title={status.root ?? 'Scanning computer...'}
               >
-                {status.root ? basename(status.root) : 'Choose a folder'}
+                {status.root ? basename(status.root) || status.root : 'Scanning computer...'}
               </div>
               <div className="truncate font-mono text-[10px] text-slate-500">
-                {status.root ?? 'AppData non-intrusive index'}
+                {autoScanNote ?? status.root ?? 'AppData non-intrusive index'}
               </div>
               <div className="mt-2 flex gap-1.5">
                 <button
                   onClick={handleChooseFolder}
-                  className="tactile flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-white/[0.06] px-2 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.12]"
+                  disabled={!!busy}
+                  className="tactile flex flex-1 items-center justify-center gap-1 rounded-lg bg-white/[0.06] px-2 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-white/[0.12] disabled:opacity-40"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
                   Switch
                 </button>
                 <button
+                  disabled={!!busy}
+                  onClick={() => void handleScanComputer()}
+                  className="tactile flex items-center justify-center gap-1 rounded-lg bg-sky-500/15 px-2 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25 disabled:opacity-40"
+                  title="Scan your user computer folder"
+                >
+                  <Monitor className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  PC
+                </button>
+                <button
                   disabled={!status.root || !!busy}
                   onClick={() =>
                     status.root &&
-                    void dispatchCommand({
-                      ScanRoot: { root: status.root, use_turbo_ntfs: status.prefs.turbo_ntfs_enabled },
-                    }).then(refreshStatus)
+                    void openAndScanRoot(status.root, status.prefs.turbo_ntfs_enabled, {
+                      silentChat: true,
+                      label: 'Rescanning files...',
+                    })
                   }
-                  className="tactile flex items-center justify-center rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-slate-300 hover:bg-white/[0.12] disabled:opacity-40"
-                  title="Rescan folder"
+                  className="tactile flex items-center justify-center rounded-lg bg-white/[0.06] px-2 py-1.5 text-slate-300 hover:bg-white/[0.12] disabled:opacity-40"
+                  title="Rescan current workspace"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} strokeWidth={1.75} />
                 </button>
@@ -844,26 +1537,39 @@ export default function App() {
             </div>
           </div>
 
-          <div className="px-3.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Session Timeline
+          <div className="flex items-center justify-between px-3.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            <span>Session Timeline</span>
+            {timelineMessages.length > 0 && (
+              <span className="tabular-nums text-[10px] font-normal text-slate-600">
+                {timelineMessages.length} saved
+              </span>
+            )}
           </div>
-          <div className="scroller flex-1 space-y-0.5 overflow-y-auto px-2.5">
-            {userMessages.length === 0 ? (
-              <div className="px-2 py-3 text-xs text-slate-500">
-                Commands in this session appear here so you can jump back anytime.
-              </div>
-            ) : (
-              userMessages.map((um) => (
-                <button
-                  key={um.id}
-                  onClick={() => jumpToMessage(um.id)}
-                  className="tactile flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-300 hover:bg-white/[0.06] hover:text-white"
-                  title="Jump to this message in the conversation"
-                >
-                  <span className="truncate">{um.text}</span>
-                  <span className="shrink-0 tabular-nums text-[10px] text-slate-500">{um.time}</span>
-                </button>
-              ))
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            {timelineOverflow.top && (
+              <div className="timeline-fade-top pointer-events-none absolute inset-x-0 top-0 z-10 h-10" />
+            )}
+            <div ref={timelineRef} className="timeline-scroller flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-8 pt-1">
+              {timelineMessages.length === 0 ? (
+                <div className="px-2 py-3 text-xs text-slate-500">
+                  Commands appear here newest first and stay saved when you close Sbup.
+                </div>
+              ) : (
+                timelineMessages.map((um) => (
+                  <button
+                    key={um.id}
+                    onClick={() => jumpToMessage(um.id)}
+                    className="tactile flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-300 hover:bg-white/[0.06] hover:text-white"
+                    title="Jump to this message in the conversation"
+                  >
+                    <span className="truncate">{um.text}</span>
+                    <span className="shrink-0 tabular-nums text-[10px] text-slate-500">{um.time}</span>
+                  </button>
+                ))
+              )}
+            </div>
+            {timelineOverflow.bottom && (
+              <div className="timeline-fade-bottom pointer-events-none absolute inset-x-0 bottom-0 z-10 h-14" />
             )}
           </div>
 
@@ -872,6 +1578,15 @@ export default function App() {
               Tools
             </div>
             {[
+              {
+                label: 'Browse & Preview Files',
+                icon: FolderSearch,
+                action: () => {
+                  setInspectorOpen(true);
+                  setInspectorTab('files');
+                  if (status.root) void loadScannedFiles(filesSubpath, filesFilter, 0, false);
+                },
+              },
               { label: 'Organize & Sort', icon: FolderKanban, action: () => void runSortInChat() },
               { label: 'Find Duplicates', icon: Copy, action: () => void runDedupInChat() },
               { label: 'Drive Size Map', icon: HardDrive, action: () => void runDriveMapInChat() },
@@ -913,6 +1628,29 @@ export default function App() {
               <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
               Zero Delete
             </span>
+            <button
+              type="button"
+              onClick={() => {
+                setConsoleOpen((v) => !v);
+                void refreshErrorLogs();
+              }}
+              className={`tactile flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium ${
+                rustErrors.length > 0
+                  ? 'bg-rose-500/18 text-rose-300 hover:bg-rose-500/28'
+                  : consoleOpen
+                    ? 'bg-white/[0.1] text-white'
+                    : 'bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-white'
+              }`}
+              title="Temporary Rust error console log"
+            >
+              <Terminal className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>Console</span>
+              {rustErrors.length > 0 && (
+                <span className="rounded bg-rose-500 px-1 py-0.5 text-[10px] font-semibold leading-none text-slate-950 tabular-nums">
+                  {rustErrors.length}
+                </span>
+              )}
+            </button>
             <button
               onClick={() => setInspectorOpen((v) => !v)}
               className={`tactile rounded-lg p-1.5 ${
@@ -1085,7 +1823,14 @@ export default function App() {
                                   {msg.command.disambiguation_files.map((f) => (
                                     <button
                                       key={f}
-                                      onClick={() => void handleSend(`move ${f} to Archive`)}
+                                      onMouseEnter={() => setHoveredRelPath(f)}
+                                      onMouseLeave={() =>
+                                        setHoveredRelPath((cur) => (cur === f ? null : cur))
+                                      }
+                                      onClick={() => {
+                                        setInput(`move ${f} to `);
+                                        inputRef.current?.focus();
+                                      }}
                                       className="tactile rounded-lg bg-white/[0.06] px-2.5 py-1 text-xs text-slate-200 hover:bg-sky-500/20"
                                     >
                                       {f}
@@ -1095,20 +1840,93 @@ export default function App() {
                               </div>
                             )}
 
+                            {msg.command && msg.command.disambiguation_folders.length > 0 && (
+                              <div className="mt-3 space-y-1.5">
+                                <div className="text-[11px] font-medium text-amber-300">Pick destination folder:</div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {msg.command.disambiguation_folders.map((d) => (
+                                    <button
+                                      key={d}
+                                      onClick={() => {
+                                        setInput(`move  to ${d}`);
+                                        inputRef.current?.focus();
+                                      }}
+                                      className="tactile rounded-lg bg-white/[0.06] px-2.5 py-1 text-xs text-slate-200 hover:bg-sky-500/20"
+                                    >
+                                      {d}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {msg.command &&
+                              String(msg.command.plan.tool ?? '') === 'ask_user' &&
+                              msg.command.disambiguation_files.length === 0 &&
+                              msg.command.disambiguation_folders.length === 0 && (
+                                <div className="mt-3 flex flex-wrap gap-1.5">
+                                  {[
+                                    { label: 'Search files...', draft: 'find ' },
+                                    { label: 'Move a file...', draft: 'move ' },
+                                    { label: 'Sort my folder', send: 'sort my folder' },
+                                    { label: 'Check duplicates', send: 'check for duplicate files' },
+                                  ].map((opt) => (
+                                    <button
+                                      key={opt.label}
+                                      type="button"
+                                      onClick={() => {
+                                        if (opt.send) {
+                                          void handleSend(opt.send);
+                                        } else if (opt.draft) {
+                                          setInput(opt.draft);
+                                          inputRef.current?.focus();
+                                        }
+                                      }}
+                                      className="tactile rounded-lg bg-white/[0.06] px-2.5 py-1 text-xs text-slate-200 hover:bg-sky-500/20"
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
                             {msg.search && (
                               <div className="mt-3 space-y-1.5">
                                 {msg.search.hits.map((hit) => (
                                   <div
                                     key={hit.rel_path}
-                                    className="flex items-start justify-between gap-3 rounded-xl bg-[#0c0f17] p-3"
+                                    onMouseEnter={() => setHoveredRelPath(hit.rel_path)}
+                                    onMouseLeave={() =>
+                                      setHoveredRelPath((cur) =>
+                                        cur === hit.rel_path ? null : cur
+                                      )
+                                    }
+                                    className={`flex items-start justify-between gap-3 rounded-xl p-3 transition-colors ${
+                                      hoveredRelPath === hit.rel_path
+                                        ? 'bg-sky-500/14 ring-1 ring-sky-400/50'
+                                        : 'bg-[#080b11]'
+                                    }`}
                                   >
-                                    <div className="min-w-0">
-                                      <div className="truncate font-mono text-xs font-medium text-white">
+                                    <button
+                                      type="button"
+                                      onClick={() => void openFilePreview(hit.rel_path)}
+                                      className="min-w-0 flex-1 text-left"
+                                      title={`Preview contents of ${hit.rel_path}`}
+                                    >
+                                      <div className="truncate font-mono text-xs font-medium text-white hover:text-sky-300">
                                         {hit.rel_path}
                                       </div>
                                       <p className="mt-0.5 line-clamp-2 text-xs text-slate-400">{hit.snippet}</p>
-                                    </div>
+                                    </button>
                                     <div className="flex shrink-0 items-center gap-1">
+                                      <button
+                                        onClick={() => void openFilePreview(hit.rel_path)}
+                                        className="tactile flex items-center gap-1 rounded-lg bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                                        title="Preview file contents"
+                                      >
+                                        <Eye className="h-3 w-3" strokeWidth={1.75} />
+                                        Preview
+                                      </button>
                                       <button
                                         onClick={() => void summarizeInChat(hit.rel_path)}
                                         className="tactile rounded-lg bg-white/[0.06] px-2 py-1 text-[11px] text-slate-200 hover:bg-white/[0.12]"
@@ -1200,7 +2018,21 @@ export default function App() {
                                           key={r.old_path}
                                           className="mt-1.5 flex items-center justify-between gap-2 text-xs"
                                         >
-                                          <span className="truncate font-mono text-slate-300">{r.old_path}</span>
+                                          <button
+                                            type="button"
+                                            onMouseEnter={() => setHoveredRelPath(r.old_path)}
+                                            onMouseLeave={() =>
+                                              setHoveredRelPath((cur) =>
+                                                cur === r.old_path ? null : cur
+                                              )
+                                            }
+                                            onClick={() => void openFilePreview(r.old_path)}
+                                            className="flex min-w-0 items-center gap-1.5 truncate font-mono text-left text-slate-300 hover:text-sky-300"
+                                            title="Preview contents before teaching"
+                                          >
+                                            <Eye className="h-3 w-3 shrink-0 text-sky-400" strokeWidth={1.75} />
+                                            <span className="truncate">{r.old_path}</span>
+                                          </button>
                                           <div className="flex items-center gap-1.5">
                                             <input
                                               value={reviewTargets[r.old_path] ?? ''}
@@ -1260,7 +2092,17 @@ export default function App() {
                                     (f.total_bytes / Math.max(1, msg.driveMap!.total_bytes)) * 100
                                   );
                                   return (
-                                    <div key={f.rel_path} className="space-y-1 text-xs">
+                                    <button
+                                      key={f.rel_path}
+                                      type="button"
+                                      onClick={() => {
+                                        setFilesSubpath(f.rel_path || '.');
+                                        setInspectorOpen(true);
+                                        setInspectorTab('files');
+                                      }}
+                                      className="tactile block w-full space-y-1 rounded-lg p-1.5 text-left text-xs hover:bg-white/[0.04]"
+                                      title={`Browse scanned files in ${f.rel_path}`}
+                                    >
                                       <div className="flex items-center justify-between gap-2">
                                         <span className="flex min-w-0 items-center gap-1.5 font-mono text-slate-200">
                                           <Folder className="h-3.5 w-3.5 shrink-0 text-sky-400" strokeWidth={1.75} />
@@ -1282,7 +2124,7 @@ export default function App() {
                                           style={{ width: `${Math.max(2, pct)}%` }}
                                         />
                                       </div>
-                                    </div>
+                                    </button>
                                   );
                                 })}
                               </div>
@@ -1304,7 +2146,7 @@ export default function App() {
               </div>
             </main>
 
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center bg-gradient-to-t from-[#090b10] via-[#090b10]/90 to-transparent px-5 pb-5 pt-10">
+            <div className="composer-scrim pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-5 pb-5 pt-14">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1352,15 +2194,101 @@ export default function App() {
                 </div>
               </form>
             </div>
+
+            {consoleOpen && (
+              <div className="z-30 flex h-52 shrink-0 flex-col bg-[#04060a] border-t border-white/[0.08]">
+                <div className="flex items-center justify-between bg-[#090c14] px-3.5 py-2 text-[11px]">
+                  <div className="flex items-center gap-2 font-mono text-slate-300">
+                    <Terminal className="h-3.5 w-3.5 text-rose-400" strokeWidth={1.75} />
+                    <span>Rust Error Console (temporary)</span>
+                    <span className="tabular-nums text-slate-500">
+                      {rustErrors.length} event(s)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void refreshErrorLogs()}
+                      className="tactile rounded bg-white/[0.06] px-2 py-0.5 text-slate-300 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      Refresh
+                    </button>
+                    {rustErrors.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const dump = rustErrors
+                            .map(
+                              (e) =>
+                                `[${new Date(e.timestamp_ms).toLocaleTimeString()}][${e.source}][${e.command}] ${e.message}`
+                            )
+                            .join('\n');
+                          void navigator.clipboard?.writeText(dump);
+                        }}
+                        className="tactile rounded bg-white/[0.06] px-2 py-0.5 text-slate-300 hover:bg-white/[0.12] hover:text-white"
+                      >
+                        Copy All
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void clearRustErrorLogs().then(() => setRustErrors([]));
+                      }}
+                      className="tactile rounded bg-white/[0.06] px-2 py-0.5 text-slate-300 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConsoleOpen(false)}
+                      className="tactile rounded p-0.5 text-slate-400 hover:text-white"
+                      aria-label="Close error console"
+                    >
+                      <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+                <div className="scroller flex-1 overflow-y-auto px-3.5 py-2 font-mono text-[11px]">
+                  {rustErrors.length === 0 ? (
+                    <div className="py-4 text-slate-500">
+                      No Rust errors captured in this session.
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {[...rustErrors].reverse().map((e) => (
+                        <div
+                          key={e.id}
+                          className="flex items-start gap-2 rounded bg-rose-500/[0.07] px-2 py-1 text-rose-200"
+                        >
+                          <span className="shrink-0 tabular-nums text-slate-500">
+                            {new Date(e.timestamp_ms).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })}
+                          </span>
+                          <span className="shrink-0 rounded bg-rose-500/20 px-1 text-[10px] text-rose-300">
+                            {e.source}:{e.command}
+                          </span>
+                          <span className="min-w-0 break-all text-rose-100">{e.message}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {inspectorOpen && (
-            <aside className="scroller flex w-80 shrink-0 flex-col overflow-y-auto bg-[#0e1118] p-4">
+            <aside className="sidebar-surface scroller flex w-84 shrink-0 flex-col overflow-y-auto p-4">
               <div className="flex items-center justify-between pb-3">
-                <div className="flex rounded-xl bg-[#151a27] p-1">
+                <div className="flex rounded-xl bg-[#0f131d] p-1">
                   {(
                     [
-                      ['workspace', 'Workspace'],
+                      ['files', 'Folders'],
+                      ['workspace', 'Status'],
                       ['undo', 'Undo'],
                       ['settings', 'Settings'],
                     ] as [InspectorTab, string][]
@@ -1370,8 +2298,11 @@ export default function App() {
                       onClick={() => {
                         setInspectorTab(t);
                         if (t === 'undo') void refreshJournal();
+                        if (t === 'files' && status.root) {
+                          void loadScannedFiles(filesSubpath, filesFilter, 0, false);
+                        }
                       }}
-                      className={`tactile rounded-lg px-2.5 py-1 text-xs font-medium ${
+                      className={`tactile rounded-lg px-2 py-1 text-[11px] font-medium ${
                         inspectorTab === t ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-white'
                       }`}
                     >
@@ -1382,10 +2313,252 @@ export default function App() {
                 <button
                   onClick={() => setInspectorOpen(false)}
                   className="tactile rounded-lg p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                  aria-label="Close panel"
                 >
                   <X className="h-4 w-4" strokeWidth={1.75} />
                 </button>
               </div>
+
+              {inspectorTab === 'files' && (
+                <div className="flex min-h-0 flex-1 flex-col space-y-2.5 text-xs">
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500"
+                      strokeWidth={1.75}
+                    />
+                    <input
+                      value={filesFilter}
+                      onChange={(e) => setFilesFilter(e.target.value)}
+                      placeholder="Filter scanned files..."
+                      className="w-full rounded-xl bg-[#0e121b] py-2 pl-8 pr-7 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-sky-500/60"
+                    />
+                    {filesFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setFilesFilter('')}
+                        className="absolute right-2 top-2 text-slate-500 hover:text-white"
+                        aria-label="Clear filter"
+                      >
+                        <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-slate-400">
+                    <span className="tabular-nums">
+                      {filesLoading
+                        ? 'Loading folders...'
+                        : filesFilter.trim()
+                          ? `${scannedFiles.length.toLocaleString()} of ${scannedTotal.toLocaleString()} matches`
+                          : `${status.indexed_files.toLocaleString()} total files`}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <label className="flex cursor-pointer items-center gap-1 text-[10px] text-slate-500 hover:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={includeExcludedTree}
+                          onChange={(e) => setIncludeExcludedTree(e.target.checked)}
+                        />
+                        Excluded
+                      </label>
+                      {filesSubpath !== '.' && (
+                        <button
+                          type="button"
+                          onClick={() => setFilesSubpath('.')}
+                          className="tactile flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/25"
+                          title="Show all folders"
+                        >
+                          <span className="max-w-24 truncate font-mono">{filesSubpath}</span>
+                          <X className="h-2.5 w-2.5" strokeWidth={2} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="scroller flex-1 overflow-y-auto pr-0.5">
+                    {filesFilter.trim() ? (
+                      scannedFiles.length === 0 ? (
+                        <div className="rounded-xl bg-[#0e121b] p-5 text-center text-xs text-slate-500">
+                          No matching files found.
+                        </div>
+                      ) : (
+                        (() => {
+                          const normHover = hoveredRelPath ? normalizeRelPath(hoveredRelPath) : null;
+                          const hoverAncestors = new Set(
+                            normHover ? ancestorFolderPaths(normHover) : []
+                          );
+                          const tree = buildFolderTree(scannedFiles, normHover);
+
+                          const renderSearchFolder = (node: FolderTreeNode, depth: number) => {
+                            const isAncestor = hoverAncestors.has(node.path);
+                            return (
+                              <div key={`sdir:${node.path}`}>
+                                <div
+                                  style={{ paddingLeft: `${depth * 12 + 8}px` }}
+                                  className={`flex items-center gap-1.5 rounded-lg py-1.5 pr-2 text-[11px] ${
+                                    isAncestor ? 'bg-sky-500/15 text-sky-200' : 'text-slate-300'
+                                  }`}
+                                >
+                                  <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
+                                  <Folder className="h-3.5 w-3.5 shrink-0 text-amber-300/80" strokeWidth={1.75} />
+                                  <span className="min-w-0 flex-1 truncate">{node.name}</span>
+                                  <span className="shrink-0 tabular-nums text-[10px] text-slate-500">
+                                    {node.totalFiles}
+                                  </span>
+                                </div>
+                                <div className="space-y-0.5">
+                                  {node.folders.map((sub) => renderSearchFolder(sub, depth + 1))}
+                                  {node.files.map((f) => renderLazyFileLeaf(f, depth + 1, normHover))}
+                                </div>
+                              </div>
+                            );
+                          };
+
+                          return (
+                            <div className="space-y-0.5 pb-2">
+                              {tree.folders.map((dir) => renderSearchFolder(dir, 0))}
+                              {tree.files.map((f) => renderLazyFileLeaf(f, 0, normHover))}
+                              {scannedFiles.length < scannedTotal && (
+                                <button
+                                  type="button"
+                                  disabled={filesLoading}
+                                  onClick={() =>
+                                    void loadScannedFiles(filesSubpath, filesFilter, scannedFiles.length, true)
+                                  }
+                                  className="tactile mt-2 w-full rounded-xl bg-white/[0.06] py-2 text-xs font-medium text-slate-300 hover:bg-white/[0.12] hover:text-white disabled:opacity-40"
+                                >
+                                  Load more ({(scannedTotal - scannedFiles.length).toLocaleString()} left)
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()
+                      )
+                    ) : (
+                      (() => {
+                        const rootKey = filesSubpath || '.';
+                        const rootEntry = dirChildrenCache[rootKey];
+                        const normHover = hoveredRelPath ? normalizeRelPath(hoveredRelPath) : null;
+                        const hoverAncestors = new Set(
+                          normHover ? ancestorFolderPaths(normHover) : []
+                        );
+
+                        if (!rootEntry) {
+                          return (
+                            <div className="rounded-xl bg-[#0e121b] p-5 text-center text-xs text-slate-500">
+                              {busy ? 'Scanning folder structure...' : 'No folders loaded yet.'}
+                            </div>
+                          );
+                        }
+                        if (rootEntry.folders.length === 0 && rootEntry.files.length === 0) {
+                          return (
+                            <div className="rounded-xl bg-[#0e121b] p-5 text-center text-xs text-slate-500">
+                              No scanned files in this folder yet.
+                            </div>
+                          );
+                        }
+
+                        const renderLazyDir = (dir: FolderChildDirView, depth: number) => {
+                          const isAncestor = hoverAncestors.has(dir.rel_path);
+                          const isOpen = isAncestor || Boolean(expandedTreeDirs[dir.rel_path]);
+                          const childEntry = dirChildrenCache[dir.rel_path];
+
+                          return (
+                            <div key={`ldir:${dir.rel_path}`}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextOpen = !isOpen;
+                                  setExpandedTreeDirs((prev) => ({
+                                    ...prev,
+                                    [dir.rel_path]: nextOpen,
+                                  }));
+                                  if (nextOpen && !childEntry) {
+                                    void loadFolderChildren(dir.rel_path, includeExcludedTree);
+                                  }
+                                }}
+                                style={{ paddingLeft: `${depth * 12 + 8}px` }}
+                                className={`tactile flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left text-[11px] ${
+                                  isAncestor
+                                    ? 'bg-sky-500/15 font-medium text-sky-200'
+                                    : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
+                                }`}
+                              >
+                                {isOpen ? (
+                                  <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
+                                )}
+                                <Folder
+                                  className={`h-3.5 w-3.5 shrink-0 ${
+                                    isAncestor
+                                      ? 'text-sky-300'
+                                      : dir.is_excluded
+                                        ? 'text-slate-500'
+                                        : 'text-amber-300/80'
+                                  }`}
+                                  strokeWidth={1.75}
+                                />
+                                <span className="min-w-0 flex-1 truncate">{dir.name}</span>
+                                <span className="shrink-0 tabular-nums text-[10px] text-slate-500">
+                                  {dir.file_count.toLocaleString()}
+                                </span>
+                              </button>
+                              {isOpen && (
+                                <div className="space-y-0.5">
+                                  {!childEntry ? (
+                                    <div
+                                      style={{ paddingLeft: `${(depth + 1) * 12 + 22}px` }}
+                                      className="py-1 text-[10px] text-slate-500"
+                                    >
+                                      Loading...
+                                    </div>
+                                  ) : (
+                                    <>
+                                      {childEntry.folders.map((sub) => renderLazyDir(sub, depth + 1))}
+                                      {childEntry.files.map((f) =>
+                                        renderLazyFileLeaf(f, depth + 1, normHover)
+                                      )}
+                                      {childEntry.total_files_in_dir > childEntry.files.length && (
+                                        <div
+                                          style={{ paddingLeft: `${(depth + 1) * 12 + 22}px` }}
+                                          className="py-1 text-[10px] text-slate-500"
+                                        >
+                                          +
+                                          {(
+                                            childEntry.total_files_in_dir - childEntry.files.length
+                                          ).toLocaleString()}{' '}
+                                          more files (use filter above)
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        };
+
+                        return (
+                          <div className="space-y-0.5 pb-2">
+                            {rootEntry.folders.map((dir) => renderLazyDir(dir, 0))}
+                            {rootEntry.files.map((f) => renderLazyFileLeaf(f, 0, normHover))}
+                            {rootEntry.total_files_in_dir > rootEntry.files.length && (
+                              <div className="px-2 py-1.5 text-[10px] text-slate-500">
+                                +
+                                {(
+                                  rootEntry.total_files_in_dir - rootEntry.files.length
+                                ).toLocaleString()}{' '}
+                                more root files (use filter above)
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()
+                    )}
+                  </div>
+                </div>
+              )}
 
               {inspectorTab === 'workspace' && (
                 <div className="space-y-3 text-xs">
@@ -1398,6 +2571,14 @@ export default function App() {
                         <span className="text-slate-400">Command Brain</span>
                         <span className="font-medium text-white">
                           {status.has_brain ? '2.62 MB INT8' : 'Rule Fallback'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Semantic Search</span>
+                        <span className="font-medium text-white">
+                          {status.embedder_mode?.startsWith('arctic')
+                            ? 'Arctic-Embed-XS (384d)'
+                            : status.embedder_mode || 'Loading...'}
                         </span>
                       </div>
                       <div className="flex justify-between">
@@ -1493,18 +2674,46 @@ export default function App() {
 
               {inspectorTab === 'settings' && (
                 <div className="space-y-4 rounded-xl bg-[#141824] p-3.5 text-xs">
-                  <label className="flex items-start gap-2.5">
-                    <input
-                      type="checkbox"
-                      className="mt-0.5"
-                      checked={prefsDraft.turbo_ntfs_enabled}
-                      onChange={(e) => setPrefsDraft({ ...prefsDraft, turbo_ntfs_enabled: e.target.checked })}
-                    />
-                    <div>
-                      <div className="font-medium text-white">Instant NTFS Drive Scan</div>
-                      <div className="text-slate-400">Optional read-only helper (default Off).</div>
-                    </div>
-                  </label>
+                  <div className="space-y-2">
+                    <label className="flex items-start gap-2.5">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={prefsDraft.turbo_ntfs_enabled}
+                        onChange={(e) => setPrefsDraft({ ...prefsDraft, turbo_ntfs_enabled: e.target.checked })}
+                      />
+                      <div>
+                        <div className="flex items-center gap-2 font-medium text-white">
+                          <span>Instant NTFS Drive Scan</span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] ${
+                              ntfsActive
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-white/[0.07] text-slate-400'
+                            }`}
+                          >
+                            {ntfsActive ? 'Active' : 'Win32 Fallback'}
+                          </span>
+                        </div>
+                        <div className="text-slate-400">
+                          Read-only elevated NTFS/USN helper (default On, falls back safely if declined).
+                        </div>
+                      </div>
+                    </label>
+                    {!ntfsActive && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void startNtfsHelper().then((res) => {
+                            setNtfsActive(res === 'running' || res === 'started');
+                          });
+                        }}
+                        className="tactile rounded-lg bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                      >
+                        Start Elevated NTFS Helper
+                      </button>
+                    )}
+                  </div>
                   <label className="flex items-start gap-2.5">
                     <input
                       type="checkbox"
@@ -1586,6 +2795,158 @@ export default function App() {
           )}
         </div>
       </div>
+
+      <dialog
+        ref={previewDialogRef}
+        aria-labelledby="file-preview-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+        className="preview-dialog"
+      >
+        <div className="flex items-start justify-between gap-3 bg-[#090c13] px-5 py-4">
+          <div className="min-w-0 flex-1">
+            <h1 id="file-preview-title" className="truncate text-base font-semibold text-white">
+              {previewFile ? basename(previewFile.rel_path) : 'File Preview'}
+            </h1>
+            {previewFile && (
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <span className="truncate font-mono text-sky-300/90">{previewFile.rel_path}</span>
+                <span className="tabular-nums">· {formatBytes(previewFile.size_bytes)}</span>
+                {previewFile.mtime_ns > 0 && <span>· {formatMtime(previewFile.mtime_ns)}</span>}
+                {previewFile.ext && (
+                  <span className="rounded bg-white/[0.08] px-1.5 py-0.5 uppercase text-slate-200">
+                    {previewFile.ext}
+                  </span>
+                )}
+                {previewFile.ocr_applied && (
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-200">
+                    Windows OCR
+                  </span>
+                )}
+                {previewFile.is_text_indexed && (
+                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-emerald-200">
+                    Indexed
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {previewFile && previewFile.content && (
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(previewFile.content);
+                  setCopiedPreview(true);
+                  window.setTimeout(() => setCopiedPreview(false), 1600);
+                }}
+                className="tactile rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.14]"
+              >
+                {copiedPreview ? 'Copied' : 'Copy Text'}
+              </button>
+            )}
+            {previewFile && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void dispatchCommand({ RevealInExplorer: { rel_path: previewFile.rel_path } })}
+                  className="tactile rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.14]"
+                >
+                  Explorer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void dispatchCommand({ OpenFile: { rel_path: previewFile.rel_path } })}
+                  className="tactile flex items-center gap-1 rounded-lg bg-sky-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" strokeWidth={2} />
+                  Open
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              autoFocus
+              onClick={closeFilePreview}
+              aria-label="Close file preview"
+              className="tactile rounded-lg bg-white/[0.07] p-1.5 text-slate-300 hover:bg-white/[0.15] hover:text-white"
+            >
+              <X className="h-4 w-4" strokeWidth={2} />
+            </button>
+          </div>
+        </div>
+
+        <div className="scroller min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+          {previewLoading && (
+            <div className="flex items-center justify-center gap-2.5 py-16 text-sm text-slate-400">
+              <RefreshCw className="h-4 w-4 animate-spin text-sky-400" strokeWidth={1.75} />
+              <span>Reading file contents offline...</span>
+            </div>
+          )}
+
+          {previewError && (
+            <div className="rounded-xl bg-rose-500/12 p-4 text-xs text-rose-200">
+              <div className="font-semibold text-rose-300">Could not preview this file</div>
+              <p className="mt-1">{previewError}</p>
+            </div>
+          )}
+
+          {previewFile && !previewLoading && (
+            <>
+              {previewFile.image_data_url && (
+                <div className="flex justify-center rounded-xl bg-[#04060a] p-4">
+                  <img
+                    src={previewFile.image_data_url}
+                    alt={basename(previewFile.rel_path)}
+                    className="max-h-96 max-w-full rounded-lg object-contain"
+                  />
+                </div>
+              )}
+
+              {previewFile.summary_sentences.length > 0 && (
+                <div className="rounded-xl bg-[#0e131e] p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                    Key Points (Extracted Verbatim)
+                  </div>
+                  <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-slate-200">
+                    {previewFile.summary_sentences.map((s, idx) => (
+                      <li key={idx} className="rounded-lg bg-[#070a10] px-3 py-2">
+                        {s}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {previewFile.content ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span className="font-medium uppercase tracking-wider text-slate-500">
+                      {previewFile.ocr_applied ? 'Extracted OCR Text' : 'File Contents'}
+                    </span>
+                    <span className="tabular-nums">
+                      {previewFile.total_chars.toLocaleString()} chars
+                      {previewFile.truncated ? ' (showing first 24,000)' : ''}
+                    </span>
+                  </div>
+                  <pre className="whitespace-pre-wrap break-words rounded-xl bg-[#04060a] p-4 font-mono text-xs leading-relaxed text-slate-200">
+                    {previewFile.content}
+                  </pre>
+                </div>
+              ) : !previewFile.image_data_url ? (
+                <div className="rounded-xl bg-[#0c1019] p-5 text-xs text-slate-300">
+                  <div className="font-semibold text-white">Binary or non-text file</div>
+                  <p className="mt-1 leading-relaxed text-slate-400">
+                    This file has no readable plain text body. You can inspect its location in Explorer or open it in its default Windows app if it is a safe non-executable file.
+                  </p>
+                  <div className="mt-3 rounded-lg bg-[#05070b] px-3 py-2 font-mono text-[11px] text-slate-400">
+                    {previewFile.abs_path}
+                  </div>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      </dialog>
     </div>
   );
 }
