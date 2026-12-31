@@ -199,3 +199,106 @@ fn sprint2_engine_commands_handle_teach_feedback_and_sort_with_semver_guard() {
         other => panic!("unexpected event: {other:?}"),
     }
 }
+
+#[test]
+fn sprint6_teach_folder_accuracy_check_and_reset_memory_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("AgentSkills")).unwrap();
+    fs::create_dir_all(root.join("GameFiles")).unwrap();
+    fs::write(
+        root.join("AgentSkills").join("SKILL.md"),
+        "# Coding Agent Skill\nInstructions for autonomous tool routing, prompt orchestration, and MCP workflow automation for an AI agent.",
+    )
+    .unwrap();
+    fs::write(
+        root.join("AgentSkills").join("agent_manifest.json"),
+        "{\"name\":\"research-skill\",\"kind\":\"ai-agent-skill\",\"tools\":[\"search\",\"summarize\"]}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("GameFiles").join("campaign_slot1.sav"),
+        "GAME_SAVE_SLOT_01_RPG_INVENTORY_HP_999",
+    )
+    .unwrap();
+    fs::write(
+        root.join("GameFiles").join("graphics_settings.ini"),
+        "[Video]\nResolution=1920x1080\nFPSLimit=144\nAntiAliasing=TAA\n",
+    )
+    .unwrap();
+
+    let mut eng = SbupEngine::new(UiPrefs::default());
+    let scan_ev = eng.handle_command(EngineCommand::ScanRoot {
+        root: root.to_string_lossy().to_string(),
+        use_turbo_ntfs: false,
+    });
+    assert!(matches!(scan_ev, EngineEvent::ScanProgress { .. }));
+
+    let teach_skill = eng.handle_command(EngineCommand::TeachFolder {
+        folder_rel_path: "AgentSkills".to_string(),
+        description: "This is a skill folder for an AI agent".to_string(),
+    });
+    match teach_skill {
+        EngineEvent::FolderTaught {
+            folder,
+            total_taught,
+            ..
+        } => {
+            assert_eq!(folder.rel_path, "AgentSkills");
+            assert_eq!(folder.files_learned, 2);
+            assert_eq!(total_taught, 1);
+        }
+        other => panic!("unexpected teach event: {other:?}"),
+    }
+
+    let teach_game = eng.handle_command(EngineCommand::TeachFolder {
+        folder_rel_path: "GameFiles".to_string(),
+        description: "This is a game file".to_string(),
+    });
+    assert!(matches!(
+        teach_game,
+        EngineEvent::FolderTaught {
+            total_taught: 2,
+            ..
+        }
+    ));
+
+    let acc_ev = eng.handle_command(EngineCommand::CheckSortAccuracy {
+        subpath: ".".to_string(),
+    });
+    match acc_ev {
+        EngineEvent::SortAccuracyReady(rep) => {
+            assert!(rep.evaluated_files >= 2);
+            assert!(rep.overall_accuracy_pct >= 50.0);
+            assert!(!rep.per_folder.is_empty());
+        }
+        other => panic!("unexpected accuracy event: {other:?}"),
+    }
+
+    let reset_learned = eng.handle_command(EngineCommand::ResetMemory {
+        scope: sbup_api::ResetMemoryScope::LearnedFoldersOnly,
+    });
+    match reset_learned {
+        EngineEvent::MemoryReset {
+            cleared_folders, ..
+        } => {
+            assert_eq!(cleared_folders, 2);
+        }
+        other => panic!("unexpected reset event: {other:?}"),
+    }
+    assert_eq!(eng.personal_folder_count(), 0);
+    assert!(eng.index().unwrap().indexed_file_count() >= 4);
+
+    let reset_all = eng.handle_command(EngineCommand::ResetMemory {
+        scope: sbup_api::ResetMemoryScope::AllMemory,
+    });
+    match reset_all {
+        EngineEvent::MemoryReset { cleared_files, .. } => {
+            assert!(cleared_files >= 4);
+        }
+        other => panic!("unexpected full reset event: {other:?}"),
+    }
+    assert_eq!(eng.index().unwrap().indexed_file_count(), 0);
+    assert!(root.join("AgentSkills").join("SKILL.md").is_file());
+    assert!(root.join("GameFiles").join("campaign_slot1.sav").is_file());
+}
