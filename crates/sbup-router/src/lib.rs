@@ -271,18 +271,39 @@ impl HybridDocumentRouter {
             }
         }
 
-        let (base_cat, fine_cat, base_conf, source) = if let Some(ref base) = self.base {
+        let (base_cat, fine_cat, base_conf, source, fallback_folder) = if let Some(ref base) = self.base {
             let pred = base.predict_with_path(old_path, text, paragraphs, boxes)?;
-            let src = if pred.confidence >= self.config.confidence_threshold
+            if pred.confidence >= self.config.confidence_threshold
                 && pred.category != BaseCategory::Other
             {
-                RouteSource::ModernBase
+                (
+                    pred.category,
+                    pred.fine_category,
+                    pred.confidence,
+                    RouteSource::ModernBase,
+                    None,
+                )
+            } else if let Some(fb) = everyday_document_fallback_folder(&ext_low) {
+                (
+                    BaseCategory::PersonalFolder,
+                    None,
+                    self.config.confidence_threshold.max(0.76),
+                    RouteSource::MetadataRule,
+                    Some(fb.to_string()),
+                )
             } else {
-                RouteSource::ReviewFallback
-            };
-            (pred.category, pred.fine_category, pred.confidence, src)
+                (pred.category, pred.fine_category, pred.confidence, RouteSource::ReviewFallback, None)
+            }
+        } else if let Some(fb) = everyday_document_fallback_folder(&ext_low) {
+            (
+                BaseCategory::PersonalFolder,
+                None,
+                self.config.confidence_threshold.max(0.76),
+                RouteSource::MetadataRule,
+                Some(fb.to_string()),
+            )
         } else {
-            (BaseCategory::Other, None, 0.0, RouteSource::ReviewFallback)
+            (BaseCategory::Other, None, 0.0, RouteSource::ReviewFallback, None)
         };
 
         let plan = build_route_plan(RoutePlanInput {
@@ -292,7 +313,7 @@ impl HybridDocumentRouter {
             boxes,
             base_category: base_cat,
             fine_category: fine_cat,
-            personal_folder: None,
+            personal_folder: fallback_folder,
             confidence: base_conf,
             route_source: source,
             confidence_threshold: self.config.confidence_threshold,
@@ -363,6 +384,17 @@ impl HybridDocumentRouter {
             row.proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
             row.plan = plan;
         }
+    }
+}
+
+fn everyday_document_fallback_folder(ext_low: &str) -> Option<&'static str> {
+    match ext_low {
+        "xlsx" | "xls" | "csv" => Some("Spreadsheets"),
+        "pptx" | "ppt" => Some("Presentations"),
+        "md" | "txt" => Some("Notes"),
+        "eml" | "msg" => Some("Emails"),
+        "pdf" | "docx" | "doc" | "rtf" => Some("Documents"),
+        _ => None,
     }
 }
 

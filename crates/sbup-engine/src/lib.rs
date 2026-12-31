@@ -3104,6 +3104,12 @@ impl SbupEngine {
                 guard.set_config(cfg);
             }
             let has_semantic_taught = guard.personal().has_semantic_profiles();
+            let taught_folder_lows: Vec<String> = guard
+                .personal()
+                .folders()
+                .iter()
+                .map(|f| f.to_ascii_lowercase())
+                .collect();
 
             for entry in &active_entries {
                 if ext_opts.top_level_only {
@@ -3126,6 +3132,19 @@ impl SbupEngine {
                     continue;
                 }
 
+                if !taught_folder_lows.is_empty() {
+                    if let Some((parent, _)) = entry.rel_path.rsplit_once('/') {
+                        let parent_low = parent.to_ascii_lowercase();
+                        if taught_folder_lows
+                            .iter()
+                            .any(|tf| parent_low == *tf || parent_low.starts_with(&format!("{tf}/")))
+                        {
+                            skipped_non_doc_count += 1;
+                            continue;
+                        }
+                    }
+                }
+
                 if is_system_skip(&entry.rel_path) {
                     skipped_non_doc_count += 1;
                     continue;
@@ -3133,9 +3152,32 @@ impl SbupEngine {
 
                 let clean_ext = normalize_ext(&entry.ext);
                 let doc_opt = indexed_docs_map.get(&entry.rel_path);
+                let on_the_fly_doc = if doc_opt.is_none()
+                    && matches!(ext_opts.mode, SortMode::DocsOnly | SortMode::All)
+                    && is_sortable_document_path(&entry.rel_path)
+                    && !is_ocr_image_extension(&clean_ext)
+                    && entry.size_bytes > 0
+                    && entry.size_bytes <= 12 * 1024 * 1024
+                {
+                    safe_resolve_under_root(
+                        store.root(),
+                        &entry.rel_path,
+                        ResolveOptions::default(),
+                    )
+                    .ok()
+                    .and_then(|(_, abs)| extract_document(&abs, &entry.rel_path).ok())
+                } else {
+                    None
+                };
                 let eff_hash = doc_opt
                     .map(|d| d.content_hash.as_str())
                     .filter(|h| !h.is_empty())
+                    .or_else(|| {
+                        on_the_fly_doc
+                            .as_ref()
+                            .map(|d| d.content_hash.as_str())
+                            .filter(|h| !h.is_empty())
+                    })
                     .unwrap_or(entry.content_hash.as_str());
 
                 if !eff_hash.is_empty() {
@@ -3160,7 +3202,10 @@ impl SbupEngine {
                     .rsplit_once('/')
                     .map(|(p, _)| photo_album_dirs.contains(&p.to_ascii_lowercase()))
                     .unwrap_or(false);
-                let doc_text = doc_opt.map(|d| d.text.as_str()).unwrap_or("");
+                let doc_text = doc_opt
+                    .map(|d| d.text.as_str())
+                    .or_else(|| on_the_fly_doc.as_ref().map(|d| d.cleaned_text.as_str()))
+                    .unwrap_or("");
                 let (has_ocr_text, _) = has_sufficient_text(doc_text, 40);
                 let file_emb: Option<Vec<f32>> = if has_semantic_taught {
                     let snippet = if !doc_text.is_empty() {

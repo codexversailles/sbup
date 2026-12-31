@@ -387,6 +387,7 @@ export default function App() {
   const [activeSummary, setActiveSummary] = useState<{ rel_path: string; sentences: string[] } | null>(null);
   const [sortMode, setSortMode] = useState<SortModeDto>('all');
   const [keepNames, setKeepNames] = useState(true);
+  const [topLevelOnly, setTopLevelOnly] = useState(true);
   const [groupEvents, setGroupEvents] = useState(true);
   const [splitRaw, setSplitRaw] = useState(false);
   const [taughtFolders, setTaughtFolders] = useState<TaughtFolderView[]>([]);
@@ -1041,7 +1042,7 @@ export default function App() {
           subpath: '.',
           mode: activeMode,
           keep_original_names: keepNames,
-          top_level_only: false,
+          top_level_only: topLevelOnly,
           group_events: groupEvents,
           event_gap_hours: 4,
           split_raw: splitRaw,
@@ -2104,6 +2105,14 @@ export default function App() {
                                     </button>
                                   ))}
                                   <label className="ml-2 flex items-center gap-1 text-[11px] text-slate-400">
+                                    <input
+                                      type="checkbox"
+                                      checked={topLevelOnly}
+                                      onChange={(e) => setTopLevelOnly(e.target.checked)}
+                                    />
+                                    Top-level only
+                                  </label>
+                                  <label className="flex items-center gap-1 text-[11px] text-slate-400">
                                     <input
                                       type="checkbox"
                                       checked={keepNames}
