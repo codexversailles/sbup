@@ -553,6 +553,79 @@ impl IndexStore {
         self.embedder.is_neural_semantic()
     }
 
+    pub fn load_cached_doc_embeddings(
+        &self,
+        subpath: &str,
+    ) -> Result<HashMap<String, Vec<f32>>, IndexError> {
+        let (norm_sub, _) = safe_resolve_under_root(
+            &self.root,
+            subpath,
+            ResolveOptions {
+                allow_dot: true,
+                allow_internal: false,
+                allow_quarantine: false,
+            },
+        )?;
+        let conn = self.open_read_connection()?;
+        let mut out = HashMap::new();
+        let decode_blob = |raw: Vec<u8>| -> Option<Vec<f32>> {
+            if raw.is_empty() {
+                return None;
+            }
+            let mut v: Vec<f32> = raw.into_iter().map(|b| (b as i8) as f32).collect();
+            let norm = v
+                .iter()
+                .map(|x| (*x as f64) * (*x as f64))
+                .sum::<f64>()
+                .sqrt() as f32;
+            if norm <= 1e-8 {
+                return None;
+            }
+            for x in &mut v {
+                *x /= norm;
+            }
+            Some(v)
+        };
+        if norm_sub == "." {
+            let mut stmt = conn.prepare(
+                "SELECT c.doc_id, v.embedding
+                 FROM chunks c
+                 JOIN chunks_vec v ON v.chunk_id = c.chunk_id
+                 WHERE c.chunk_index = 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (doc_id, blob) = row?;
+                if let Some(vec) = decode_blob(blob) {
+                    out.insert(doc_id, vec);
+                }
+            }
+        } else {
+            let prefix = format!("{norm_sub}/");
+            let mut upper = prefix.clone();
+            upper.pop();
+            upper.push('0');
+            let mut stmt = conn.prepare(
+                "SELECT c.doc_id, v.embedding
+                 FROM chunks c
+                 JOIN chunks_vec v ON v.chunk_id = c.chunk_id
+                 WHERE c.chunk_index = 0 AND c.doc_id >= ?1 AND c.doc_id < ?2",
+            )?;
+            let rows = stmt.query_map(params![prefix, upper], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (doc_id, blob) = row?;
+                if let Some(vec) = decode_blob(blob) {
+                    out.insert(doc_id, vec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn open_connection(&self) -> Result<Connection, IndexError> {
         register_sqlite_vec();
         let conn = Connection::open(&self.db_path)?;

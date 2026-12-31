@@ -3111,6 +3111,116 @@ impl SbupEngine {
                 .map(|f| f.to_ascii_lowercase())
                 .collect();
 
+            let mut cached_embs: HashMap<String, Vec<f32>> = if has_semantic_taught {
+                store.load_cached_doc_embeddings(subpath).unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+
+            if has_semantic_taught {
+                let mut to_embed: Vec<(String, String)> = Vec::new();
+                for entry in &active_entries {
+                    if ext_opts.top_level_only {
+                        let rel_within = if norm_sub.is_empty() {
+                            entry.rel_path.as_str()
+                        } else {
+                            entry
+                                .rel_path
+                                .strip_prefix(&format!("{norm_sub}/"))
+                                .unwrap_or(entry.rel_path.as_str())
+                        };
+                        if rel_within.contains('/') {
+                            continue;
+                        }
+                    }
+                    if find_enclosing_bundle(&entry.rel_path, &protected_bundles).is_some()
+                        || is_system_skip(&entry.rel_path)
+                    {
+                        continue;
+                    }
+                    if !taught_folder_lows.is_empty() {
+                        if let Some((parent, _)) = entry.rel_path.rsplit_once('/') {
+                            let parent_low = parent.to_ascii_lowercase();
+                            if taught_folder_lows
+                                .iter()
+                                .any(|tf| parent_low == *tf || parent_low.starts_with(&format!("{tf}/")))
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    let clean_ext = normalize_ext(&entry.ext);
+                    if matches!(ext_opts.mode, SortMode::Photos)
+                        || (is_media_lane_candidate_ext(&clean_ext)
+                            && !is_ocr_image_extension(&clean_ext))
+                    {
+                        continue;
+                    }
+                    if cached_embs.contains_key(&entry.rel_path) {
+                        continue;
+                    }
+                    let doc_text = indexed_docs_map
+                        .get(&entry.rel_path)
+                        .map(|d| d.text.as_str())
+                        .unwrap_or("");
+                    let snippet = if !doc_text.is_empty() {
+                        format!(
+                            "{}\n{}",
+                            entry.rel_path,
+                            doc_text.chars().take(600).collect::<String>()
+                        )
+                    } else if is_plain_text_preview_ext(&clean_ext)
+                        && entry.size_bytes <= 1024 * 1024
+                    {
+                        let body = safe_resolve_under_root(
+                            store.root(),
+                            &entry.rel_path,
+                            ResolveOptions::default(),
+                        )
+                        .ok()
+                        .and_then(|(_, abs)| read_bounded_text_preview(&abs, 2048))
+                        .unwrap_or_default();
+                        format!("{}\n{}", entry.rel_path, body.chars().take(600).collect::<String>())
+                    } else {
+                        format!("{} .{}", entry.rel_path, clean_ext)
+                    };
+                    to_embed.push((entry.rel_path.clone(), snippet));
+                }
+
+                if !to_embed.is_empty() {
+                    let workers = self.prefs.max_worker_threads.clamp(1, 4);
+                    if workers > 1 && to_embed.len() >= 4 {
+                        let chunk_sz = to_embed.len().div_ceil(workers);
+                        let mut computed: Vec<(String, Vec<f32>)> =
+                            Vec::with_capacity(to_embed.len());
+                        std::thread::scope(|s| {
+                            let mut handles = Vec::new();
+                            for slice in to_embed.chunks(chunk_sz) {
+                                handles.push(s.spawn(move || {
+                                    slice
+                                        .iter()
+                                        .map(|(rp, snip)| (rp.clone(), store.embed_document_f32(snip)))
+                                        .collect::<Vec<_>>()
+                                }));
+                            }
+                            for h in handles {
+                                if let Ok(part) = h.join() {
+                                    computed.extend(part);
+                                }
+                            }
+                        });
+                        for (rp, vec) in computed {
+                            cached_embs.insert(rp, vec);
+                        }
+                    } else {
+                        for (rp, snip) in to_embed {
+                            let vec = store.embed_document_f32(&snip);
+                            cached_embs.insert(rp, vec);
+                        }
+                    }
+                }
+            }
+
             for entry in &active_entries {
                 if ext_opts.top_level_only {
                     let rel_within = if norm_sub.is_empty() {
@@ -3207,29 +3317,8 @@ impl SbupEngine {
                     .or_else(|| on_the_fly_doc.as_ref().map(|d| d.cleaned_text.as_str()))
                     .unwrap_or("");
                 let (has_ocr_text, _) = has_sufficient_text(doc_text, 40);
-                let file_emb: Option<Vec<f32>> = if has_semantic_taught {
-                    let snippet = if !doc_text.is_empty() {
-                        format!(
-                            "{}\n{}",
-                            entry.rel_path,
-                            doc_text.chars().take(600).collect::<String>()
-                        )
-                    } else if is_plain_text_preview_ext(&clean_ext)
-                        && entry.size_bytes <= 1024 * 1024
-                    {
-                        let body = safe_resolve_under_root(
-                            store.root(),
-                            &entry.rel_path,
-                            ResolveOptions::default(),
-                        )
-                        .ok()
-                        .and_then(|(_, abs)| read_bounded_text_preview(&abs, 2048))
-                        .unwrap_or_default();
-                        format!("{}\n{}", entry.rel_path, body.chars().take(600).collect::<String>())
-                    } else {
-                        format!("{} .{}", entry.rel_path, clean_ext)
-                    };
-                    Some(store.embed_document_f32(&snippet))
+                let file_emb: Option<&[f32]> = if has_semantic_taught {
+                    cached_embs.get(&entry.rel_path).map(Vec::as_slice)
                 } else {
                     None
                 };
@@ -3250,7 +3339,7 @@ impl SbupEngine {
                                 doc_text,
                                 None,
                                 None,
-                                file_emb.as_deref(),
+                                file_emb,
                             )?
                         } else {
                             let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
@@ -3260,7 +3349,7 @@ impl SbupEngine {
                                 doc_text,
                                 Some(&paras),
                                 Some(&boxes),
-                                file_emb.as_deref(),
+                                file_emb,
                             )?
                         };
                         rows.push(row);
@@ -3277,7 +3366,7 @@ impl SbupEngine {
                             &entry.rel_path,
                             eff_hash,
                             doc_text,
-                            file_emb.as_deref(),
+                            file_emb,
                         )? {
                             rows.push(prow);
                         } else if let Some(nrow) = route_nondoc_metadata_only(
@@ -3306,7 +3395,7 @@ impl SbupEngine {
                                     doc_text,
                                     None,
                                     None,
-                                    file_emb.as_deref(),
+                                    file_emb,
                                 )?
                             } else {
                                 let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
@@ -3316,7 +3405,7 @@ impl SbupEngine {
                                     doc_text,
                                     Some(&paras),
                                     Some(&boxes),
-                                    file_emb.as_deref(),
+                                    file_emb,
                                 )?
                             };
                             rows.push(row);
@@ -3327,7 +3416,7 @@ impl SbupEngine {
                                 &entry.rel_path,
                                 eff_hash,
                                 doc_text,
-                                file_emb.as_deref(),
+                                file_emb,
                             )? {
                                 rows.push(prow);
                             } else if let Some(nrow) = route_nondoc_metadata_only(
