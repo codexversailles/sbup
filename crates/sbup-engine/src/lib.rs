@@ -9,9 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sbup_api::{
     DedupClusterView, DriveFolderView, EngineCommand, EngineEvent, FilePreviewView,
-    FolderAccuracyView, FolderChildDirView, JournalTxView, ScannedFileItemView, SearchHitView,
-    SearchQuery, SortAccuracyMismatchView, SortAccuracyReportView, SortModeDto, SortRowView,
-    TaughtFolderView, UiPrefs, WorkspaceStatusView,
+    FolderAccuracyView, FolderChildDirView, JournalTxView, ResetMemoryScope, ScannedFileItemView,
+    SearchHitView, SearchQuery, SortAccuracyMismatchView, SortAccuracyReportView, SortModeDto,
+    SortRowView, TaughtFolderView, UiPrefs, WorkspaceStatusView,
 };
 use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
@@ -2677,6 +2677,38 @@ impl SbupEngine {
         Ok(list)
     }
 
+    pub fn reset_memory(
+        &mut self,
+        scope: ResetMemoryScope,
+    ) -> Result<(usize, usize), EngineError> {
+        let cleared_folders = self.personal_folder_count();
+        if let Some(ref lock) = self.router {
+            if let Ok(mut guard) = lock.lock() {
+                guard.set_personal(PersonalFolderRouter::empty());
+            }
+        }
+        if let Some(ref personal_dir) = self.personal_model_dir {
+            let _ = std::fs::remove_file(personal_dir.join("personal_router.safetensors"));
+            let _ = std::fs::remove_file(personal_dir.join("personal_router_meta.json"));
+            let _ = std::fs::remove_dir(personal_dir);
+        }
+        let mut cleared_files = 0usize;
+        if let Some(ref store) = self.index {
+            match scope {
+                ResetMemoryScope::LearnedFoldersOnly => {
+                    let _ = store.clear_routing_feedback();
+                }
+                ResetMemoryScope::AllMemory => {
+                    cleared_files = store.clear_index_memory()?;
+                    self.set_prefs(UiPrefs::default());
+                }
+            }
+        } else if scope == ResetMemoryScope::AllMemory {
+            self.set_prefs(UiPrefs::default());
+        }
+        Ok((cleared_folders, cleared_files))
+    }
+
     pub fn check_sort_accuracy(&self, subpath: &str) -> Result<SortAccuracyReportView, EngineError> {
         let t0 = std::time::Instant::now();
         let store = self.index()?;
@@ -4208,6 +4240,14 @@ impl SbupEngine {
                     Err(e) => EngineEvent::Error(e.to_string()),
                 }
             }
+            EngineCommand::ResetMemory { scope } => match self.reset_memory(scope) {
+                Ok((cleared_folders, cleared_files)) => EngineEvent::MemoryReset {
+                    scope,
+                    cleared_folders,
+                    cleared_files,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
             EngineCommand::SummarizeFile { rel_path } => match self.summarize_file(&rel_path, 4) {
                 Ok(res) => EngineEvent::FileSummary {
                     rel_path: res.rel_path,

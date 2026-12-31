@@ -35,6 +35,7 @@ import {
 import {
   checkNtfsHelper,
   clearRustErrorLogs,
+  clearUiSession,
   dispatchCommand,
   getDefaultScanRoot,
   getRustErrorLogs,
@@ -55,6 +56,7 @@ import type {
   FolderChildDirView,
   JournalTxView,
   PlannedOperationV2,
+  ResetMemoryScope,
   RustErrorLogEntry,
   ScannedFileItemView,
   SearchHitView,
@@ -398,6 +400,9 @@ export default function App() {
   const [teachFeedback, setTeachFeedback] = useState<string | null>(null);
   const [accuracyReport, setAccuracyReport] = useState<SortAccuracyReportView | null>(null);
   const [accuracyLoading, setAccuracyLoading] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [confirmFullReset, setConfirmFullReset] = useState(false);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
   const [journal, setJournal] = useState<JournalTxView[]>([]);
   const [scannedFiles, setScannedFiles] = useState<ScannedFileItemView[]>([]);
   const [scannedTotal, setScannedTotal] = useState(0);
@@ -893,6 +898,52 @@ export default function App() {
       }
     } finally {
       setAccuracyLoading(false);
+    }
+  };
+
+  const runResetMemory = async (scope: ResetMemoryScope) => {
+    setResetBusy(true);
+    setResetNotice(null);
+    try {
+      const ev = await dispatchCommand({ ResetMemory: { scope } });
+      if ('MemoryReset' in ev) {
+        const mr = ev.MemoryReset as {
+          scope: ResetMemoryScope;
+          cleared_folders: number;
+          cleared_files: number;
+        };
+        setTaughtFolders([]);
+        setAccuracyReport(null);
+        setConfirmFullReset(false);
+        if (scope === 'all_memory') {
+          setMessages([]);
+          setActiveSummary(null);
+          setDirChildrenCache({});
+          setScannedFiles([]);
+          setScannedTotal(0);
+          setExpandedTreeDirs({});
+          setAutoScanNote('Memory cleared · click Rescan or Switch to scan again');
+          setPrefsDraft(DEFAULT_PREFS);
+          try {
+            window.localStorage.removeItem(SESSION_STORAGE_KEY);
+          } catch {
+            void 0;
+          }
+          await clearUiSession().catch(() => undefined);
+          setResetNotice(
+            `Cleared ${mr.cleared_folders} learned folder(s), ${mr.cleared_files.toLocaleString()} indexed file entries, and chat history. Your real files are untouched.`
+          );
+        } else {
+          setResetNotice(
+            `Cleared ${mr.cleared_folders} learned folder(s) and routing memory. Your file index and real files are untouched.`
+          );
+        }
+        await refreshStatus();
+      } else if ('Error' in ev) {
+        setResetNotice(`Reset failed: ${String(ev.Error)}`);
+      }
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -3095,6 +3146,67 @@ export default function App() {
                   >
                     Save Preferences
                   </button>
+
+                  <div className="space-y-2.5 border-t border-white/[0.08] pt-4">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-300/80">
+                      Memory &amp; Reset
+                    </div>
+                    <p className="leading-relaxed text-slate-400">
+                      Remove taught folder memory or wipe Sbup&apos;s entire local index and session memory. Your real files on disk are never deleted or modified.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={resetBusy}
+                      onClick={() => void runResetMemory('learned_folders_only')}
+                      className="tactile flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-500/15 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      {resetBusy ? 'Resetting...' : `Reset Learned Folders (${taughtFolders.length})`}
+                    </button>
+                    {!confirmFullReset ? (
+                      <button
+                        type="button"
+                        disabled={resetBusy}
+                        onClick={() => setConfirmFullReset(true)}
+                        className="tactile flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-500/15 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                      >
+                        <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        Reset All Memory (Index + Taught + Chat)
+                      </button>
+                    ) : (
+                      <div className="space-y-2 rounded-xl bg-rose-500/12 p-3">
+                        <div className="font-medium text-rose-200">
+                          Confirm full memory reset?
+                        </div>
+                        <div className="text-[11px] text-rose-200/80">
+                          Clears learned folders, file index, OCR cache, embeddings, and saved session history. Real files stay untouched.
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={resetBusy}
+                            onClick={() => void runResetMemory('all_memory')}
+                            className="tactile flex-1 rounded-lg bg-rose-500 py-1.5 text-xs font-semibold text-slate-950 hover:bg-rose-400 disabled:opacity-40"
+                          >
+                            {resetBusy ? 'Clearing...' : 'Yes, Reset All'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resetBusy}
+                            onClick={() => setConfirmFullReset(false)}
+                            className="tactile rounded-lg bg-white/[0.08] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/[0.15]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {resetNotice && (
+                      <div className="rounded-xl bg-white/[0.05] px-3 py-2 text-[11px] leading-relaxed text-slate-200">
+                        {resetNotice}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </aside>

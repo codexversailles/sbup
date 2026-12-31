@@ -78,6 +78,7 @@ fn command_label(cmd: &EngineCommand) -> &'static str {
         EngineCommand::ForgetFolder { .. } => "ForgetFolder",
         EngineCommand::ListTaughtFolders => "ListTaughtFolders",
         EngineCommand::CheckSortAccuracy { .. } => "CheckSortAccuracy",
+        EngineCommand::ResetMemory { .. } => "ResetMemory",
         EngineCommand::RecordFeedback { .. } => "RecordFeedback",
         EngineCommand::ApplyManifest { .. } => "ApplyManifest",
         EngineCommand::UndoTransaction { .. } => "UndoTransaction",
@@ -121,6 +122,15 @@ fn save_ui_session(payload: String) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, payload.as_bytes()).map_err(|e| format!("session write error: {e}"))?;
     fs::rename(&tmp, &path).map_err(|e| format!("session commit error: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_ui_session() -> Result<(), String> {
+    let path = ui_session_path();
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("session clear error: {e}"))?;
+    }
     Ok(())
 }
 
@@ -273,7 +283,9 @@ async fn dispatch_command(
 
     if matches!(
         cmd,
-        EngineCommand::OpenWorkspace { .. } | EngineCommand::FastScanRoot { .. }
+        EngineCommand::OpenWorkspace { .. }
+            | EngineCommand::FastScanRoot { .. }
+            | EngineCommand::ResetMemory { .. }
     ) {
         state.cancel_bg_scan();
     }
@@ -374,6 +386,7 @@ fn main() {
             pick_folder,
             load_ui_session,
             save_ui_session,
+            clear_ui_session,
             get_default_scan_root,
             path_exists,
             start_ntfs_helper,

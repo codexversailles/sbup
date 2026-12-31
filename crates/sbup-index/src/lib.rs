@@ -506,6 +506,33 @@ impl IndexStore {
             .max(0) as usize
     }
 
+    pub fn clear_routing_feedback(&self) -> Result<(), IndexError> {
+        let conn = self.open_connection()?;
+        conn.execute("DELETE FROM routing_feedback", [])?;
+        Ok(())
+    }
+
+    pub fn clear_index_memory(&self) -> Result<usize, IndexError> {
+        self.close_read_connection();
+        let prev_count = self.indexed_file_count();
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM chunks_vec", [])?;
+        tx.execute("DELETE FROM chunks", [])?;
+        tx.execute("DELETE FROM documents", [])?;
+        tx.execute("DELETE FROM files_inventory", [])?;
+        tx.execute("DELETE FROM dedup_sketches", [])?;
+        tx.execute("DELETE FROM ocr_cache", [])?;
+        tx.execute("DELETE FROM media_metadata", [])?;
+        tx.execute("DELETE FROM file_tags", [])?;
+        tx.execute("DELETE FROM routing_feedback", [])?;
+        tx.execute("DELETE FROM drive_volumes", [])?;
+        tx.execute("DELETE FROM index_meta WHERE key = 'last_scan_at'", [])?;
+        tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(prev_count)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

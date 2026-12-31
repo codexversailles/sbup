@@ -59,6 +59,10 @@ export async function saveUiSession(payload: string): Promise<void> {
   return tauriInvoke<void>('save_ui_session', { payload });
 }
 
+export async function clearUiSession(): Promise<void> {
+  return tauriInvoke<void>('clear_ui_session');
+}
+
 export async function getDefaultScanRoot(): Promise<string> {
   return tauriInvoke<string>('get_default_scan_root');
 }

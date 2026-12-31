@@ -1,5 +1,7 @@
 export type SortModeDto = 'docs_only' | 'photos' | 'non_docs' | 'all';
 
+export type ResetMemoryScope = 'learned_folders_only' | 'all_memory';
+
 export interface UiPrefs {
   turbo_ntfs_enabled: boolean;
   ocr_enabled: boolean;
@@ -243,6 +245,7 @@ export type EngineCommand =
   | { ForgetFolder: { folder_rel_path: string } }
   | 'ListTaughtFolders'
   | { CheckSortAccuracy: { subpath: string } }
+  | { ResetMemory: { scope: ResetMemoryScope } }
   | { RecordFeedback: { rel_path: string; chosen_folder: string } }
   | { ApplyManifest: { manifest_id: string; expected_sha256: string } }
   | { UndoTransaction: { tx_id: string } }

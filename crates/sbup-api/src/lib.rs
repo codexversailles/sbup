@@ -228,6 +228,13 @@ pub struct SortAccuracyReportView {
     pub elapsed_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetMemoryScope {
+    LearnedFoldersOnly,
+    AllMemory,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EngineCommand {
     OpenWorkspace {
@@ -272,6 +279,7 @@ pub enum EngineCommand {
     ForgetFolder { folder_rel_path: String },
     ListTaughtFolders,
     CheckSortAccuracy { subpath: String },
+    ResetMemory { scope: ResetMemoryScope },
     RecordFeedback { rel_path: String, chosen_folder: String },
     ApplyManifest { manifest_id: String, expected_sha256: String },
     UndoTransaction { tx_id: String },
@@ -355,6 +363,7 @@ pub enum EngineEvent {
     FolderTaught { folder: TaughtFolderView, total_taught: usize, elapsed_ms: f64 },
     TaughtFoldersList { folders: Vec<TaughtFolderView> },
     SortAccuracyReady(SortAccuracyReportView),
+    MemoryReset { scope: ResetMemoryScope, cleared_folders: usize, cleared_files: usize },
     JournalHistory { entries: Vec<JournalTxView> },
     FileOpened { rel_path: String, revealed: bool },
     Error(String),
