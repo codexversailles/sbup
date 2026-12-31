@@ -405,7 +405,7 @@ export default function App() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [copiedPreview, setCopiedPreview] = useState(false);
-  const [timelineOverflow, setTimelineOverflow] = useState({ top: false, bottom: false });
+  const [timelineOverflowBottom, setTimelineOverflowBottom] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -1382,11 +1382,9 @@ export default function App() {
     const el = timelineRef.current;
     if (!el) return;
     const syncFade = () => {
-      const hasMoreStart = el.scrollTop > 4;
       const hasMoreEnd = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
-      setTimelineOverflow({ top: hasMoreStart, bottom: hasMoreEnd });
+      setTimelineOverflowBottom(hasMoreEnd);
       if (typeof CSS === 'undefined' || !CSS.supports('animation-timeline', 'scroll()')) {
-        el.classList.toggle('more-start', hasMoreStart);
         el.classList.toggle('more-end', hasMoreEnd);
       }
     };
@@ -1546,9 +1544,6 @@ export default function App() {
             )}
           </div>
           <div className="relative flex min-h-0 flex-1 flex-col">
-            {timelineOverflow.top && (
-              <div className="timeline-fade-top pointer-events-none absolute inset-x-0 top-0 z-10 h-10" />
-            )}
             <div ref={timelineRef} className="timeline-scroller flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-8 pt-1">
               {timelineMessages.length === 0 ? (
                 <div className="px-2 py-3 text-xs text-slate-500">
@@ -1568,7 +1563,7 @@ export default function App() {
                 ))
               )}
             </div>
-            {timelineOverflow.bottom && (
+            {timelineOverflowBottom && (
               <div className="timeline-fade-bottom pointer-events-none absolute inset-x-0 bottom-0 z-10 h-14" />
             )}
           </div>

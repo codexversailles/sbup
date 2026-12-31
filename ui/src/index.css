@@ -1,11 +1,5 @@
 @import "tailwindcss";
 
-@property --fade-start {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
 @property --fade-end {
   syntax: "<length>";
   inherits: false;
@@ -151,23 +145,13 @@ body,
   overscroll-behavior: contain;
   scrollbar-width: none;
   --fade-size: 3.75rem;
-  scroll-padding-block: var(--fade-size);
+  scroll-padding-bottom: var(--fade-size);
   mask:
     linear-gradient(black, black) no-clip subtract,
-    linear-gradient(to bottom, black, transparent) 0 0 / 100% var(--fade-start) no-repeat no-clip,
     linear-gradient(to bottom, transparent, black) 0 100% / 100% var(--fade-end) no-repeat no-clip;
-  animation: reveal-fade-start linear both, hide-fade-end linear both;
+  animation: hide-fade-end linear both;
   animation-timeline: scroll(self block);
-  animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
-}
-
-.timeline-fade-top {
-  background: linear-gradient(
-    to bottom var(--in-oklab),
-    #030407 0%,
-    rgba(4, 6, 10, 0.82) 52%,
-    transparent 100%
-  );
+  animation-range: calc(100% - var(--fade-size)) 100%;
 }
 
 .timeline-fade-bottom {
@@ -215,12 +199,6 @@ dialog.preview-dialog::backdrop {
   display: none;
 }
 
-@keyframes reveal-fade-start {
-  to {
-    --fade-start: var(--fade-size);
-  }
-}
-
 @keyframes hide-fade-end {
   from {
     --fade-end: var(--fade-size);
@@ -230,11 +208,7 @@ dialog.preview-dialog::backdrop {
 @supports not (animation-timeline: scroll()) {
   .timeline-scroller {
     animation: none;
-    transition: --fade-start 200ms ease, --fade-end 200ms ease;
-  }
-
-  .timeline-scroller.more-start {
-    --fade-start: var(--fade-size);
+    transition: --fade-end 200ms ease;
   }
 
   .timeline-scroller.more-end {
