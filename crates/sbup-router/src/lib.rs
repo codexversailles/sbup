@@ -128,10 +128,27 @@ impl HybridDocumentRouter {
         paragraphs: Option<&[String]>,
         boxes: Option<&[[f32; 4]]>,
     ) -> Result<SortPreviewRow, RouterError> {
+        self.route_document_with_embedding(old_path, content_hash, text, paragraphs, boxes, None)
+    }
+
+    pub fn route_document_with_embedding(
+        &self,
+        old_path: &str,
+        content_hash: &str,
+        text: &str,
+        paragraphs: Option<&[String]>,
+        boxes: Option<&[[f32; 4]]>,
+        file_embedding: Option<&[f32]>,
+    ) -> Result<SortPreviewRow, RouterError> {
         let t0 = Instant::now();
-        let personal_pred =
-            self.personal
-                .predict(old_path, content_hash, text, paragraphs, boxes);
+        let personal_pred = self.personal.predict_with_semantic(
+            old_path,
+            content_hash,
+            text,
+            paragraphs,
+            boxes,
+            file_embedding,
+        );
 
         if let Some(ref p_pred) = personal_pred {
             if p_pred.from_exact_feedback {
@@ -174,6 +191,33 @@ impl HybridDocumentRouter {
 
         let (ok_text, _) = has_sufficient_text(text, effective_min_alpha);
         if !ok_text {
+            if let Some(p_pred) = personal_pred {
+                if p_pred.confidence >= self.config.confidence_threshold {
+                    let plan = build_route_plan(RoutePlanInput {
+                        old_path,
+                        text,
+                        paragraphs,
+                        boxes,
+                        base_category: BaseCategory::PersonalFolder,
+                        fine_category: None,
+                        personal_folder: Some(p_pred.folder),
+                        confidence: p_pred.confidence,
+                        route_source: RouteSource::PersonalTrainer,
+                        confidence_threshold: self.config.confidence_threshold,
+                        min_alpha_chars: effective_min_alpha,
+                        max_year: self.config.max_year,
+                        keep_original_names: self.config.keep_original_names,
+                        allow_empty_text: true,
+                    })?;
+                    let proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
+                    return Ok(SortPreviewRow {
+                        old_path: old_path.to_string(),
+                        proposed_path,
+                        plan,
+                        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+            }
             let plan = build_route_plan(RoutePlanInput {
                 old_path,
                 text,
@@ -264,6 +308,52 @@ impl HybridDocumentRouter {
             plan,
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    pub fn route_nondoc_with_personal(
+        &self,
+        old_path: &str,
+        content_hash: &str,
+        snippet_text: &str,
+        file_embedding: Option<&[f32]>,
+    ) -> Result<Option<SortPreviewRow>, RouterError> {
+        let t0 = Instant::now();
+        let Some(p_pred) = self.personal.predict_with_semantic(
+            old_path,
+            content_hash,
+            snippet_text,
+            None,
+            None,
+            file_embedding,
+        ) else {
+            return Ok(None);
+        };
+        if !p_pred.from_exact_feedback && p_pred.confidence < self.config.confidence_threshold {
+            return Ok(None);
+        }
+        let plan = build_route_plan(RoutePlanInput {
+            old_path,
+            text: snippet_text,
+            paragraphs: None,
+            boxes: None,
+            base_category: BaseCategory::PersonalFolder,
+            fine_category: None,
+            personal_folder: Some(p_pred.folder),
+            confidence: p_pred.confidence,
+            route_source: RouteSource::PersonalTrainer,
+            confidence_threshold: self.config.confidence_threshold,
+            min_alpha_chars: 0,
+            max_year: self.config.max_year,
+            keep_original_names: true,
+            allow_empty_text: true,
+        })?;
+        let proposed_path = format!("{}/{}", plan.target_folder, plan.suggested_filename);
+        Ok(Some(SortPreviewRow {
+            old_path: old_path.to_string(),
+            proposed_path,
+            plan,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }))
     }
 
     pub fn disambiguate_rows(rows: &mut [SortPreviewRow], occupied_rel_paths: &HashSet<String>) {

@@ -59,6 +59,7 @@ import type {
   ScannedFileItemView,
   SearchHitView,
   SortModeDto,
+  TaughtFolderView,
   UiPrefs,
   WorkspaceStatusView,
 } from './types';
@@ -385,7 +386,15 @@ export default function App() {
   const [keepNames, setKeepNames] = useState(true);
   const [groupEvents, setGroupEvents] = useState(true);
   const [splitRaw, setSplitRaw] = useState(false);
-  const [reviewTargets, setReviewTargets] = useState<Record<string, string>>({});
+  const [taughtFolders, setTaughtFolders] = useState<TaughtFolderView[]>([]);
+  const [teachTarget, setTeachTarget] = useState<{
+    relPath: string;
+    name: string;
+    fileCount?: number;
+  } | null>(null);
+  const [teachDescription, setTeachDescription] = useState('');
+  const [teachBusy, setTeachBusy] = useState(false);
+  const [teachFeedback, setTeachFeedback] = useState<string | null>(null);
   const [journal, setJournal] = useState<JournalTxView[]>([]);
   const [scannedFiles, setScannedFiles] = useState<ScannedFileItemView[]>([]);
   const [scannedTotal, setScannedTotal] = useState(0);
@@ -411,6 +420,7 @@ export default function App() {
   const endRef = useRef<HTMLDivElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const previewDialogRef = useRef<HTMLDialogElement>(null);
+  const teachDialogRef = useRef<HTMLDialogElement>(null);
   const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const treeFileRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const sessionLoadedRef = useRef(false);
@@ -536,6 +546,7 @@ export default function App() {
         const sp = fastEv.ScanProgress as { files_seen: number; mode: string; elapsed_ms: number };
         await refreshStatus();
         await refreshJournal();
+        await refreshTaughtFolders();
         setFilesSubpath('.');
         await loadScannedFiles('.', '', 0, false);
         const fastTime =
@@ -860,6 +871,83 @@ export default function App() {
     }
   };
 
+  const refreshTaughtFolders = async () => {
+    const ev = await dispatchCommand('ListTaughtFolders');
+    if ('TaughtFoldersList' in ev) {
+      setTaughtFolders((ev.TaughtFoldersList as { folders: TaughtFolderView[] }).folders);
+    }
+  };
+
+  const openTeachFolderDialog = (relPath: string, name: string, fileCount?: number) => {
+    const norm = normalizeRelPath(relPath);
+    const existing = taughtFolders.find((t) => normalizeRelPath(t.rel_path) === norm);
+    setTeachTarget({ relPath: norm, name, fileCount });
+    setTeachDescription(existing?.description ?? '');
+    setTeachFeedback(null);
+    const dialog = teachDialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  };
+
+  const closeTeachFolderDialog = () => {
+    const dialog = teachDialogRef.current;
+    if (dialog?.open) {
+      dialog.close();
+    }
+    setTeachTarget(null);
+    setTeachFeedback(null);
+  };
+
+  const submitTeachFolder = async () => {
+    if (!teachTarget) return;
+    setTeachBusy(true);
+    setTeachFeedback(null);
+    try {
+      const ev = await dispatchCommand({
+        TeachFolder: {
+          folder_rel_path: teachTarget.relPath,
+          description: teachDescription.trim(),
+        },
+      });
+      if ('FolderTaught' in ev) {
+        const res = ev.FolderTaught as {
+          folder: TaughtFolderView;
+          total_taught: number;
+          elapsed_ms: number;
+        };
+        await refreshTaughtFolders();
+        await refreshStatus();
+        const extSummary =
+          res.folder.extensions.length > 0
+            ? ` · types: ${res.folder.extensions.slice(0, 5).map((e) => `.${e}`).join(', ')}`
+            : '';
+        setTeachFeedback(
+          `Learned from ${res.folder.files_learned} file(s) inside${extSummary} (${res.elapsed_ms.toFixed(0)} ms).`
+        );
+      } else if ('Error' in ev) {
+        setTeachFeedback(`Error: ${String(ev.Error)}`);
+      }
+    } finally {
+      setTeachBusy(false);
+    }
+  };
+
+  const submitForgetFolder = async (relPath: string) => {
+    setTeachBusy(true);
+    try {
+      const ev = await dispatchCommand({ ForgetFolder: { folder_rel_path: relPath } });
+      if ('TaughtFoldersList' in ev) {
+        setTaughtFolders((ev.TaughtFoldersList as { folders: TaughtFolderView[] }).folders);
+        await refreshStatus();
+        setTeachDescription('');
+        setTeachFeedback('Removed this folder from Sbup memory.');
+      }
+    } finally {
+      setTeachBusy(false);
+    }
+  };
+
   const handleChooseFolder = async () => {
     const picked = await pickFolder();
     if (!picked) return;
@@ -953,29 +1041,6 @@ export default function App() {
           title: `${formatBytes(dm.total_bytes)} across ${dm.total_files.toLocaleString()} files`,
           subtitle: `Mapped via ${dm.scan_mode} in ${dm.elapsed_ms.toFixed(1)} ms (${dm.doc_files.toLocaleString()} documents).`,
           driveMap: dm,
-        });
-      }
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const runTeachInChat = async () => {
-    if (!status.root) return;
-    pushMsg({ id: makeId(), role: 'user', text: 'Teach Sbup my folder layout', time: nowClock() });
-    setBusy('Learning your folders...');
-    try {
-      const ev = await dispatchCommand({ TrainPersonalFolders: { root: status.root } });
-      if ('PersonalTrainerReady' in ev) {
-        const pt = ev.PersonalTrainerReady as { folder_count: number; file_count: number; elapsed_ms: number };
-        await refreshStatus();
-        pushMsg({
-          id: makeId(),
-          role: 'assistant',
-          time: nowClock(),
-          tone: 'ok',
-          title: `Learned ${pt.folder_count} personal folder(s)`,
-          subtitle: `Trained offline from ${pt.file_count} files in ${pt.elapsed_ms.toFixed(1)} ms.`,
         });
       }
     } finally {
@@ -1588,7 +1653,6 @@ export default function App() {
               { label: 'Organize & Sort', icon: FolderKanban, action: () => void runSortInChat() },
               { label: 'Find Duplicates', icon: Copy, action: () => void runDedupInChat() },
               { label: 'Drive Size Map', icon: HardDrive, action: () => void runDriveMapInChat() },
-              { label: 'Teach My Folders', icon: Sparkles, action: () => void runTeachInChat() },
             ].map((item) => {
               const Icon = item.icon;
               return (
@@ -2007,7 +2071,7 @@ export default function App() {
                                 {msg.sort.rows.some((r) => r.needs_review) && (
                                   <div className="rounded-xl bg-[#0c0f17] p-3">
                                     <div className="pb-1.5 text-[11px] font-medium text-amber-300">
-                                      Needs Review (stayed untouched - teach Sbup where they go)
+                                      Needs Review (stayed untouched · double-click or click the sparkle icon on any folder in Folders to teach Sbup)
                                     </div>
                                     {msg.sort.rows
                                       .filter((r) => r.needs_review)
@@ -2026,47 +2090,22 @@ export default function App() {
                                             }
                                             onClick={() => void openFilePreview(r.old_path)}
                                             className="flex min-w-0 items-center gap-1.5 truncate font-mono text-left text-slate-300 hover:text-sky-300"
-                                            title="Preview contents before teaching"
+                                            title="Preview file contents"
                                           >
                                             <Eye className="h-3 w-3 shrink-0 text-sky-400" strokeWidth={1.75} />
                                             <span className="truncate">{r.old_path}</span>
                                           </button>
-                                          <div className="flex items-center gap-1.5">
-                                            <input
-                                              value={reviewTargets[r.old_path] ?? ''}
-                                              onChange={(e) =>
-                                                setReviewTargets((prev) => ({
-                                                  ...prev,
-                                                  [r.old_path]: e.target.value,
-                                                }))
-                                              }
-                                              placeholder="Folder..."
-                                              className="w-32 rounded-lg bg-[#161b2a] px-2.5 py-1 text-xs text-white focus:outline-none focus:ring-1 focus:ring-sky-500/60"
-                                            />
-                                            <button
-                                              disabled={!(reviewTargets[r.old_path] ?? '').trim()}
-                                              onClick={() =>
-                                                void dispatchCommand({
-                                                  RecordFeedback: {
-                                                    rel_path: r.old_path,
-                                                    chosen_folder: reviewTargets[r.old_path].trim(),
-                                                  },
-                                                }).then(() =>
-                                                  pushMsg({
-                                                    id: makeId(),
-                                                    role: 'assistant',
-                                                    time: nowClock(),
-                                                    tone: 'ok',
-                                                    title: `Learned folder for ${basename(r.old_path)}`,
-                                                    subtitle: `Future similar files will route to ${reviewTargets[r.old_path].trim()}.`,
-                                                  })
-                                                )
-                                              }
-                                              className="tactile rounded-lg bg-amber-500/80 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
-                                            >
-                                              Teach
-                                            </button>
-                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setInspectorOpen(true);
+                                              setInspectorTab('files');
+                                              setHoveredRelPath(r.old_path);
+                                            }}
+                                            className="tactile shrink-0 rounded-lg bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-sky-500/20 hover:text-sky-200"
+                                          >
+                                            Locate in Folders
+                                          </button>
                                         </div>
                                       ))}
                                   </div>
@@ -2342,6 +2381,33 @@ export default function App() {
                     )}
                   </div>
 
+                  <div className="rounded-xl bg-[#0b0f18] px-2.5 py-2 text-[11px]">
+                    <div className="flex items-center justify-between gap-2 text-slate-400">
+                      <span className="flex items-center gap-1.5 font-medium text-slate-200">
+                        <Sparkles className="h-3.5 w-3.5 text-sky-400" strokeWidth={1.75} />
+                        Teach Folders ({taughtFolders.length})
+                      </span>
+                      <span className="text-[10px] text-slate-500">Double-click or click icon</span>
+                    </div>
+                    {taughtFolders.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {taughtFolders.map((tf) => (
+                          <button
+                            key={tf.rel_path}
+                            type="button"
+                            onClick={() =>
+                              openTeachFolderDialog(tf.rel_path, basename(tf.rel_path) || tf.rel_path, tf.files_learned)
+                            }
+                            className="tactile max-w-full truncate rounded-md bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                            title={tf.description ? `${tf.rel_path}: ${tf.description}` : tf.rel_path}
+                          >
+                            {basename(tf.rel_path) || tf.rel_path}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-slate-400">
                     <span className="tabular-nums">
                       {filesLoading
@@ -2399,10 +2465,36 @@ export default function App() {
                                 >
                                   <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
                                   <Folder className="h-3.5 w-3.5 shrink-0 text-amber-300/80" strokeWidth={1.75} />
-                                  <span className="min-w-0 flex-1 truncate">{node.name}</span>
+                                  <span
+                                    onDoubleClick={() =>
+                                      openTeachFolderDialog(node.path, node.name, node.totalFiles)
+                                    }
+                                    className="min-w-0 flex-1 cursor-pointer truncate"
+                                    title="Double-click to teach Sbup what this folder is for"
+                                  >
+                                    {node.name}
+                                  </span>
                                   <span className="shrink-0 tabular-nums text-[10px] text-slate-500">
                                     {node.totalFiles}
                                   </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openTeachFolderDialog(node.path, node.name, node.totalFiles);
+                                    }}
+                                    className={`tactile shrink-0 rounded p-0.5 ${
+                                      taughtFolders.some(
+                                        (t) => normalizeRelPath(t.rel_path) === normalizeRelPath(node.path)
+                                      )
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : 'text-slate-500 hover:bg-sky-500/20 hover:text-sky-300'
+                                    }`}
+                                    title="Teach Sbup what this folder is for"
+                                    aria-label={`Teach folder ${node.name}`}
+                                  >
+                                    <Sparkles className="h-3 w-3" strokeWidth={1.75} />
+                                  </button>
                                 </div>
                                 <div className="space-y-0.5">
                                   {node.folders.map((sub) => renderSearchFolder(sub, depth + 1))}
@@ -2460,48 +2552,91 @@ export default function App() {
                           const isAncestor = hoverAncestors.has(dir.rel_path);
                           const isOpen = isAncestor || Boolean(expandedTreeDirs[dir.rel_path]);
                           const childEntry = dirChildrenCache[dir.rel_path];
+                          const taughtEntry = taughtFolders.find(
+                            (t) => normalizeRelPath(t.rel_path) === normalizeRelPath(dir.rel_path)
+                          );
 
                           return (
                             <div key={`ldir:${dir.rel_path}`}>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const nextOpen = !isOpen;
-                                  setExpandedTreeDirs((prev) => ({
-                                    ...prev,
-                                    [dir.rel_path]: nextOpen,
-                                  }));
-                                  if (nextOpen && !childEntry) {
-                                    void loadFolderChildren(dir.rel_path, includeExcludedTree);
-                                  }
-                                }}
+                              <div
                                 style={{ paddingLeft: `${depth * 12 + 8}px` }}
-                                className={`tactile flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left text-[11px] ${
+                                className={`group flex w-full items-center gap-1 rounded-lg py-1 pr-1.5 text-[11px] ${
                                   isAncestor
                                     ? 'bg-sky-500/15 font-medium text-sky-200'
-                                    : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
+                                    : taughtEntry
+                                      ? 'bg-emerald-500/[0.06] text-slate-200 hover:bg-emerald-500/[0.12]'
+                                      : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
                                 }`}
                               >
-                                {isOpen ? (
-                                  <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
-                                ) : (
-                                  <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
-                                )}
-                                <Folder
-                                  className={`h-3.5 w-3.5 shrink-0 ${
-                                    isAncestor
-                                      ? 'text-sky-300'
-                                      : dir.is_excluded
-                                        ? 'text-slate-500'
-                                        : 'text-amber-300/80'
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextOpen = !isOpen;
+                                    setExpandedTreeDirs((prev) => ({
+                                      ...prev,
+                                      [dir.rel_path]: nextOpen,
+                                    }));
+                                    if (nextOpen && !childEntry) {
+                                      void loadFolderChildren(dir.rel_path, includeExcludedTree);
+                                    }
+                                  }}
+                                  onDoubleClick={(e) => {
+                                    e.stopPropagation();
+                                    openTeachFolderDialog(dir.rel_path, dir.name, dir.file_count);
+                                  }}
+                                  className="tactile flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
+                                  title={
+                                    taughtEntry
+                                      ? `Taught: ${taughtEntry.description || taughtEntry.rel_path} (double-click to edit)`
+                                      : `Click to expand · double-click to teach "${dir.name}"`
+                                  }
+                                >
+                                  {isOpen ? (
+                                    <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" strokeWidth={2} />
+                                  )}
+                                  <Folder
+                                    className={`h-3.5 w-3.5 shrink-0 ${
+                                      isAncestor
+                                        ? 'text-sky-300'
+                                        : taughtEntry
+                                          ? 'text-emerald-300'
+                                          : dir.is_excluded
+                                            ? 'text-slate-500'
+                                            : 'text-amber-300/80'
+                                    }`}
+                                    strokeWidth={1.75}
+                                  />
+                                  <span className="min-w-0 flex-1 truncate">{dir.name}</span>
+                                  {taughtEntry && (
+                                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                                  )}
+                                  <span className="shrink-0 tabular-nums text-[10px] text-slate-500">
+                                    {dir.file_count.toLocaleString()}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openTeachFolderDialog(dir.rel_path, dir.name, dir.file_count);
+                                  }}
+                                  className={`tactile shrink-0 rounded-md p-1 transition-opacity ${
+                                    taughtEntry
+                                      ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                                      : 'text-slate-500 opacity-60 hover:bg-sky-500/20 hover:text-sky-300 group-hover:opacity-100'
                                   }`}
-                                  strokeWidth={1.75}
-                                />
-                                <span className="min-w-0 flex-1 truncate">{dir.name}</span>
-                                <span className="shrink-0 tabular-nums text-[10px] text-slate-500">
-                                  {dir.file_count.toLocaleString()}
-                                </span>
-                              </button>
+                                  title={
+                                    taughtEntry
+                                      ? `Taught folder (${taughtEntry.description || 'learned contents'})`
+                                      : `Teach Sbup what "${dir.name}" is for`
+                                  }
+                                  aria-label={`Teach folder ${dir.name}`}
+                                >
+                                  <Sparkles className="h-3 w-3" strokeWidth={1.75} />
+                                </button>
+                              </div>
                               {isOpen && (
                                 <div className="space-y-0.5">
                                   {!childEntry ? (
@@ -2793,6 +2928,130 @@ export default function App() {
           )}
         </div>
       </div>
+
+      <dialog
+        ref={teachDialogRef}
+        aria-labelledby="teach-folder-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+        className="preview-dialog"
+        style={{ maxWidth: '34rem' }}
+      >
+        <div className="flex items-start justify-between gap-3 bg-[#090c13] px-5 py-4">
+          <div className="min-w-0 flex-1">
+            <h1 id="teach-folder-title" className="flex items-center gap-2 text-base font-semibold text-white">
+              <Sparkles className="h-4 w-4 text-sky-400" strokeWidth={1.75} />
+              <span className="truncate">Teach Folder: {teachTarget?.name ?? ''}</span>
+            </h1>
+            {teachTarget && (
+              <div className="mt-1 truncate font-mono text-[11px] text-sky-300/80">
+                {teachTarget.relPath}
+                {typeof teachTarget.fileCount === 'number'
+                  ? ` · ${teachTarget.fileCount.toLocaleString()} file(s)`
+                  : ''}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={closeTeachFolderDialog}
+            aria-label="Close teach dialog"
+            className="tactile rounded-lg bg-white/[0.07] p-1.5 text-slate-300 hover:bg-white/[0.15] hover:text-white"
+          >
+            <X className="h-4 w-4" strokeWidth={2} />
+          </button>
+        </div>
+
+        <div className="space-y-4 p-5 text-xs">
+          <p className="leading-relaxed text-slate-400">
+            Describe what belongs here. Sbup will read files, extensions, filenames, and text inside this folder offline so future files route here automatically.
+          </p>
+
+          <div className="space-y-1.5">
+            <label htmlFor="teach-folder-desc" className="block font-medium text-slate-200">
+              What is this folder for?
+            </label>
+            <textarea
+              id="teach-folder-desc"
+              rows={3}
+              value={teachDescription}
+              onChange={(e) => setTeachDescription(e.target.value)}
+              placeholder='e.g. "This is a skill folder for an AI agent" or "This is a game file"'
+              className="w-full rounded-xl bg-[#04060a] p-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-sky-500/70"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              Quick examples
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'This is a skill folder for an AI agent',
+                'This is a game file',
+                'Work invoices, receipts, and billing PDFs',
+                'School lectures, assignments, and study notes',
+              ].map((ex) => (
+                <button
+                  key={ex}
+                  type="button"
+                  onClick={() => setTeachDescription(ex)}
+                  className="tactile rounded-lg bg-white/[0.06] px-2.5 py-1 text-[11px] text-slate-300 hover:bg-sky-500/20 hover:text-white"
+                >
+                  {ex}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {teachFeedback && (
+            <div
+              className={`rounded-xl px-3.5 py-2.5 text-xs ${
+                teachFeedback.startsWith('Error:')
+                  ? 'bg-rose-500/15 text-rose-200'
+                  : 'bg-emerald-500/15 text-emerald-200'
+              }`}
+            >
+              {teachFeedback}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            {teachTarget &&
+            taughtFolders.some(
+              (t) => normalizeRelPath(t.rel_path) === normalizeRelPath(teachTarget.relPath)
+            ) ? (
+              <button
+                type="button"
+                disabled={teachBusy}
+                onClick={() => void submitForgetFolder(teachTarget.relPath)}
+                className="tactile rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+              >
+                Forget Folder
+              </button>
+            ) : (
+              <span className="text-[11px] text-slate-500">100% offline · Arctic-Embed-XS + local router</span>
+            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={closeTeachFolderDialog}
+                className="tactile rounded-xl bg-white/[0.07] px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/[0.14]"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={teachBusy || !teachTarget}
+                onClick={() => void submitTeachFolder()}
+                className="tactile flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
+              >
+                <Sparkles className="h-3.5 w-3.5" strokeWidth={2} />
+                {teachBusy ? 'Reading folder...' : 'Teach Folder'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </dialog>
 
       <dialog
         ref={previewDialogRef}

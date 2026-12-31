@@ -165,6 +165,14 @@ export interface FilePreviewView {
   is_text_indexed: boolean;
 }
 
+export interface TaughtFolderView {
+  rel_path: string;
+  description: string;
+  files_learned: number;
+  extensions: string[];
+  sample_files: string[];
+}
+
 export interface RustErrorLogEntry {
   id: number;
   timestamp_ms: number;
@@ -199,6 +207,9 @@ export type EngineCommand =
   | { ScanDuplicates: { subpath: string } }
   | { SummarizeFile: { rel_path: string } }
   | { TrainPersonalFolders: { root: string } }
+  | { TeachFolder: { folder_rel_path: string; description: string } }
+  | { ForgetFolder: { folder_rel_path: string } }
+  | 'ListTaughtFolders'
   | { RecordFeedback: { rel_path: string; chosen_folder: string } }
   | { ApplyManifest: { manifest_id: string; expected_sha256: string } }
   | { UndoTransaction: { tx_id: string } }

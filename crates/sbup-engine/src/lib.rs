@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sbup_api::{
     DedupClusterView, DriveFolderView, EngineCommand, EngineEvent, FilePreviewView,
     FolderChildDirView, JournalTxView, ScannedFileItemView, SearchHitView, SearchQuery,
-    SortModeDto, SortRowView, UiPrefs, WorkspaceStatusView,
+    SortModeDto, SortRowView, TaughtFolderView, UiPrefs, WorkspaceStatusView,
 };
 use sbup_brain::{BrainError, CommandBrain};
 use sbup_contracts::{
@@ -2430,6 +2430,252 @@ impl SbupEngine {
         Ok(report)
     }
 
+    pub fn list_taught_folders(&self) -> Vec<TaughtFolderView> {
+        self.router
+            .as_ref()
+            .and_then(|lock| lock.lock().ok())
+            .map(|guard| {
+                guard
+                    .personal()
+                    .taught_folder_profiles()
+                    .into_iter()
+                    .map(|(rel_path, description, files_learned, extensions, sample_files)| {
+                        TaughtFolderView {
+                            rel_path,
+                            description,
+                            files_learned,
+                            extensions,
+                            sample_files,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn teach_folder(
+        &self,
+        folder_rel_path: &str,
+        description: &str,
+    ) -> Result<(TaughtFolderView, usize, f64), EngineError> {
+        let store = self.index()?;
+        let personal_dir = self
+            .personal_model_dir
+            .as_ref()
+            .ok_or(EngineError::NoRoot)?;
+        let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
+
+        let (norm_folder, abs_folder) = safe_resolve_under_root(
+            store.root(),
+            folder_rel_path,
+            ResolveOptions::default(),
+        )?;
+        if !abs_folder.is_dir() {
+            return Err(EngineError::InvalidArgument(format!(
+                "folder does not exist: {norm_folder}"
+            )));
+        }
+
+        let mut entries = store.list_active_inventory_entries(&norm_folder)?;
+        if entries.is_empty() {
+            if let Ok(walked) = sbup_ntfs::safe_walk_files(store.root(), &norm_folder) {
+                for w in walked.entries {
+                    entries.push(InventoryEntry {
+                        rel_path: w.rel_path,
+                        ext: w.ext,
+                        size_bytes: w.size_bytes,
+                        mtime_ns: w.mtime_ns,
+                        content_hash: String::new(),
+                    });
+                }
+            }
+        }
+        let indexed_map: HashMap<String, IndexedDocumentText> = store
+            .list_indexed_documents(&norm_folder)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.rel_path.clone(), d))
+            .collect();
+
+        let mut ext_counts: HashMap<String, usize> = HashMap::new();
+        let mut sample_files: Vec<String> = Vec::new();
+        for e in &entries {
+            let clean_ext = normalize_ext(&e.ext);
+            if !clean_ext.is_empty() {
+                *ext_counts.entry(clean_ext).or_insert(0) += 1;
+            }
+            if sample_files.len() < 10 {
+                let name = Path::new(&e.rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&e.rel_path)
+                    .to_string();
+                if !sample_files.contains(&name) {
+                    sample_files.push(name);
+                }
+            }
+        }
+        let mut ext_pairs: Vec<(String, usize)> = ext_counts.into_iter().collect();
+        ext_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_extensions: Vec<String> = ext_pairs.into_iter().take(10).map(|(e, _)| e).collect();
+
+        let max_inspect = 36usize;
+        let stride = if entries.len() > max_inspect {
+            entries.len() as f64 / max_inspect as f64
+        } else {
+            1.0
+        };
+        let mut samples: Vec<PersonalTrainingSample> = Vec::new();
+        let mut embed_texts: Vec<String> = Vec::new();
+
+        let folder_summary_text = format!(
+            "Folder: {norm_folder}\nDescription: {}\nFile types: {}\nExample files: {}",
+            description.trim(),
+            top_extensions.join(", "),
+            sample_files.join(", ")
+        );
+        embed_texts.push(folder_summary_text);
+
+        let inspect_count = entries.len().min(max_inspect);
+        for i in 0..inspect_count {
+            let idx = ((i as f64) * stride) as usize;
+            let entry = &entries[idx.min(entries.len() - 1)];
+            let clean_ext = normalize_ext(&entry.ext);
+            let mut text = String::new();
+            let mut content_hash = entry.content_hash.clone();
+            let mut paragraphs = Vec::new();
+            let mut boxes = Vec::new();
+
+            if let Some(doc) = indexed_map.get(&entry.rel_path) {
+                text = doc.text.clone();
+                content_hash = doc.content_hash.clone();
+                if !doc.ocr_boxes.is_empty() {
+                    let (p, b) = ocr_boxes_to_paragraphs(&doc.ocr_boxes);
+                    paragraphs = p;
+                    boxes = b;
+                }
+            } else if let Ok((_, abs_file)) =
+                safe_resolve_under_root(store.root(), &entry.rel_path, ResolveOptions::default())
+            {
+                if is_sortable_document_path(&entry.rel_path) && entry.size_bytes <= 16 * 1024 * 1024
+                {
+                    if let Ok(doc) = extract_document(&abs_file, &entry.rel_path) {
+                        text = doc.cleaned_text;
+                        content_hash = doc.content_hash;
+                    }
+                } else if is_plain_text_preview_ext(&clean_ext) && entry.size_bytes <= 2 * 1024 * 1024
+                {
+                    if let Some(raw) = read_bounded_text_preview(&abs_file, 6144) {
+                        text = raw;
+                    }
+                }
+            }
+
+            let file_name = Path::new(&entry.rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&entry.rel_path);
+            let sample_body = if text.trim().is_empty() {
+                format!("{file_name} .{clean_ext} {}", description.trim())
+            } else {
+                let snippet: String = text.chars().take(1800).collect();
+                format!("{file_name}\n{snippet}")
+            };
+            if embed_texts.len() < 13 {
+                embed_texts.push(sample_body.chars().take(700).collect());
+            }
+            samples.push(PersonalTrainingSample {
+                folder: norm_folder.clone(),
+                rel_path: entry.rel_path.clone(),
+                content_hash,
+                text: sample_body,
+                paragraphs,
+                boxes,
+            });
+        }
+
+        let mut centroid: Vec<f32> = Vec::new();
+        for (i, t) in embed_texts.iter().enumerate() {
+            let v = store.embed_document_f32(t);
+            if v.is_empty() {
+                continue;
+            }
+            let weight = if i == 0 { 2.5f32 } else { 1.0f32 };
+            if centroid.is_empty() {
+                centroid = vec![0.0f32; v.len()];
+            }
+            if centroid.len() == v.len() {
+                for (acc, val) in centroid.iter_mut().zip(v.iter()) {
+                    *acc += val * weight;
+                }
+            }
+        }
+        let norm = centroid
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt() as f32;
+        let centroid_opt = if norm > 1e-8 {
+            for v in &mut centroid {
+                *v /= norm;
+            }
+            Some(centroid)
+        } else {
+            None
+        };
+
+        let mut guard = router_lock
+            .lock()
+            .map_err(|_| EngineError::InvalidArgument("router lock poisoned".to_string()))?;
+        let elapsed_ms = guard.personal_mut().teach_folder_profile(
+            &norm_folder,
+            description,
+            &samples,
+            top_extensions.clone(),
+            sample_files.clone(),
+            centroid_opt,
+        )?;
+        guard.personal().save_artifacts(personal_dir)?;
+        let total_taught = guard.personal().folders().len();
+
+        let view = TaughtFolderView {
+            rel_path: norm_folder,
+            description: description.trim().to_string(),
+            files_learned: samples.len(),
+            extensions: top_extensions,
+            sample_files,
+        };
+        Ok((view, total_taught, elapsed_ms))
+    }
+
+    pub fn forget_folder(&self, folder_rel_path: &str) -> Result<Vec<TaughtFolderView>, EngineError> {
+        let personal_dir = self
+            .personal_model_dir
+            .as_ref()
+            .ok_or(EngineError::NoRoot)?;
+        let router_lock = self.router.as_ref().ok_or(EngineError::NoRoot)?;
+        let mut guard = router_lock
+            .lock()
+            .map_err(|_| EngineError::InvalidArgument("router lock poisoned".to_string()))?;
+        guard.personal_mut().forget_folder(folder_rel_path);
+        guard.personal().save_artifacts(personal_dir)?;
+        let list = guard
+            .personal()
+            .taught_folder_profiles()
+            .into_iter()
+            .map(|(rel_path, description, files_learned, extensions, sample_files)| {
+                TaughtFolderView {
+                    rel_path,
+                    description,
+                    files_learned,
+                    extensions,
+                    sample_files,
+                }
+            })
+            .collect();
+        Ok(list)
+    }
+
     pub fn propose_sort_plan(
         &self,
         subpath: &str,
@@ -2537,6 +2783,7 @@ impl SbupEngine {
                 cfg.keep_original_names = opts.keep_original_names;
                 guard.set_config(cfg);
             }
+            let has_semantic_taught = guard.personal().has_semantic_profiles();
 
             for entry in &active_entries {
                 if ext_opts.top_level_only {
@@ -2595,6 +2842,32 @@ impl SbupEngine {
                     .unwrap_or(false);
                 let doc_text = doc_opt.map(|d| d.text.as_str()).unwrap_or("");
                 let (has_ocr_text, _) = has_sufficient_text(doc_text, 40);
+                let file_emb: Option<Vec<f32>> = if has_semantic_taught {
+                    let snippet = if !doc_text.is_empty() {
+                        format!(
+                            "{}\n{}",
+                            entry.rel_path,
+                            doc_text.chars().take(600).collect::<String>()
+                        )
+                    } else if is_plain_text_preview_ext(&clean_ext)
+                        && entry.size_bytes <= 1024 * 1024
+                    {
+                        let body = safe_resolve_under_root(
+                            store.root(),
+                            &entry.rel_path,
+                            ResolveOptions::default(),
+                        )
+                        .ok()
+                        .and_then(|(_, abs)| read_bounded_text_preview(&abs, 2048))
+                        .unwrap_or_default();
+                        format!("{}\n{}", entry.rel_path, body.chars().take(600).collect::<String>())
+                    } else {
+                        format!("{} .{}", entry.rel_path, clean_ext)
+                    };
+                    Some(store.embed_document_f32(&snippet))
+                } else {
+                    None
+                };
 
                 match ext_opts.mode {
                     SortMode::DocsOnly => {
@@ -2606,15 +2879,23 @@ impl SbupEngine {
                             .map(|d| d.ocr_boxes.as_slice())
                             .unwrap_or(&[]);
                         let row = if boxes_slice.is_empty() {
-                            guard.route_document(&entry.rel_path, eff_hash, doc_text, None, None)?
+                            guard.route_document_with_embedding(
+                                &entry.rel_path,
+                                eff_hash,
+                                doc_text,
+                                None,
+                                None,
+                                file_emb.as_deref(),
+                            )?
                         } else {
                             let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
-                            guard.route_document(
+                            guard.route_document_with_embedding(
                                 &entry.rel_path,
                                 eff_hash,
                                 doc_text,
                                 Some(&paras),
                                 Some(&boxes),
+                                file_emb.as_deref(),
                             )?
                         };
                         rows.push(row);
@@ -2627,7 +2908,14 @@ impl SbupEngine {
                         }
                     }
                     SortMode::NonDocs => {
-                        if let Some(nrow) = route_nondoc_metadata_only(
+                        if let Some(prow) = guard.route_nondoc_with_personal(
+                            &entry.rel_path,
+                            eff_hash,
+                            doc_text,
+                            file_emb.as_deref(),
+                        )? {
+                            rows.push(prow);
+                        } else if let Some(nrow) = route_nondoc_metadata_only(
                             &entry.rel_path,
                             &clean_ext,
                             max_year,
@@ -2647,24 +2935,46 @@ impl SbupEngine {
                                 .map(|d| d.ocr_boxes.as_slice())
                                 .unwrap_or(&[]);
                             let row = if boxes_slice.is_empty() {
-                                guard.route_document(
+                                guard.route_document_with_embedding(
                                     &entry.rel_path,
                                     eff_hash,
                                     doc_text,
                                     None,
                                     None,
+                                    file_emb.as_deref(),
                                 )?
                             } else {
                                 let (paras, boxes) = ocr_boxes_to_paragraphs(boxes_slice);
-                                guard.route_document(
+                                guard.route_document_with_embedding(
                                     &entry.rel_path,
                                     eff_hash,
                                     doc_text,
                                     Some(&paras),
                                     Some(&boxes),
+                                    file_emb.as_deref(),
                                 )?
                             };
                             rows.push(row);
+                        } else if !is_media_lane_candidate_ext(&clean_ext)
+                            && has_semantic_taught
+                        {
+                            if let Some(prow) = guard.route_nondoc_with_personal(
+                                &entry.rel_path,
+                                eff_hash,
+                                doc_text,
+                                file_emb.as_deref(),
+                            )? {
+                                rows.push(prow);
+                            } else if let Some(nrow) = route_nondoc_metadata_only(
+                                &entry.rel_path,
+                                &clean_ext,
+                                max_year,
+                                ext_opts.include_code_and_data,
+                            )? {
+                                rows.push(nrow);
+                            } else {
+                                skipped_non_doc_count += 1;
+                            }
                         } else if is_media_lane_candidate_ext(&clean_ext) {
                             media_candidates.push(entry.clone());
                         } else if let Some(nrow) = route_nondoc_metadata_only(
@@ -3584,6 +3894,26 @@ impl SbupEngine {
                     Err(e) => EngineEvent::Error(e.to_string()),
                 }
             }
+            EngineCommand::TeachFolder {
+                folder_rel_path,
+                description,
+            } => match self.teach_folder(&folder_rel_path, &description) {
+                Ok((folder, total_taught, elapsed_ms)) => EngineEvent::FolderTaught {
+                    folder,
+                    total_taught,
+                    elapsed_ms,
+                },
+                Err(e) => EngineEvent::Error(e.to_string()),
+            },
+            EngineCommand::ForgetFolder { folder_rel_path } => {
+                match self.forget_folder(&folder_rel_path) {
+                    Ok(folders) => EngineEvent::TaughtFoldersList { folders },
+                    Err(e) => EngineEvent::Error(e.to_string()),
+                }
+            }
+            EngineCommand::ListTaughtFolders => EngineEvent::TaughtFoldersList {
+                folders: self.list_taught_folders(),
+            },
             EngineCommand::SummarizeFile { rel_path } => match self.summarize_file(&rel_path, 4) {
                 Ok(res) => EngineEvent::FileSummary {
                     rel_path: res.rel_path,

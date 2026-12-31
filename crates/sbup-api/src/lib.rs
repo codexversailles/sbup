@@ -184,6 +184,15 @@ pub struct FilePreviewView {
     pub is_text_indexed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaughtFolderView {
+    pub rel_path: String,
+    pub description: String,
+    pub files_learned: usize,
+    pub extensions: Vec<String>,
+    pub sample_files: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EngineCommand {
     OpenWorkspace {
@@ -224,6 +233,9 @@ pub enum EngineCommand {
     ScanDuplicates { subpath: String },
     SummarizeFile { rel_path: String },
     TrainPersonalFolders { root: String },
+    TeachFolder { folder_rel_path: String, description: String },
+    ForgetFolder { folder_rel_path: String },
+    ListTaughtFolders,
     RecordFeedback { rel_path: String, chosen_folder: String },
     ApplyManifest { manifest_id: String, expected_sha256: String },
     UndoTransaction { tx_id: String },
@@ -304,6 +316,8 @@ pub enum EngineEvent {
     ManifestApplied { tx_id: String, op_count: usize, elapsed_ms: f64 },
     TransactionUndone { tx_id: String, restored_count: usize, elapsed_ms: f64 },
     PersonalTrainerReady { folder_count: usize, file_count: usize, elapsed_ms: f64 },
+    FolderTaught { folder: TaughtFolderView, total_taught: usize, elapsed_ms: f64 },
+    TaughtFoldersList { folders: Vec<TaughtFolderView> },
     JournalHistory { entries: Vec<JournalTxView> },
     FileOpened { rel_path: String, revealed: bool },
     Error(String),

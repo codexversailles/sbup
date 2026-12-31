@@ -108,6 +108,14 @@ struct PersonalRouterMeta {
     struct_std: Vec<f32>,
     exact_feedback: BTreeMap<String, String>,
     suppressed_feedback: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    folder_descriptions: BTreeMap<String, String>,
+    #[serde(default)]
+    folder_extensions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    folder_sample_files: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    folder_semantic_embeddings: BTreeMap<String, Vec<f32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +366,10 @@ pub struct PersonalFolderRouter {
     struct_std: [f32; STRUCT_DIM],
     exact_feedback: BTreeMap<String, String>,
     suppressed_feedback: BTreeMap<String, HashSet<String>>,
+    folder_descriptions: BTreeMap<String, String>,
+    folder_extensions: BTreeMap<String, Vec<String>>,
+    folder_sample_files: BTreeMap<String, Vec<String>>,
+    folder_semantic_embeddings: BTreeMap<String, Vec<f32>>,
 }
 
 impl PersonalFolderRouter {
@@ -376,6 +388,10 @@ impl PersonalFolderRouter {
             struct_std: [1.0; STRUCT_DIM],
             exact_feedback: BTreeMap::new(),
             suppressed_feedback: BTreeMap::new(),
+            folder_descriptions: BTreeMap::new(),
+            folder_extensions: BTreeMap::new(),
+            folder_sample_files: BTreeMap::new(),
+            folder_semantic_embeddings: BTreeMap::new(),
         }
     }
 
@@ -385,6 +401,40 @@ impl PersonalFolderRouter {
 
     pub fn folders(&self) -> &[String] {
         &self.folders
+    }
+
+    pub fn has_semantic_profiles(&self) -> bool {
+        !self.folder_semantic_embeddings.is_empty() || !self.folder_descriptions.is_empty()
+    }
+
+    pub fn folder_description(&self, folder: &str) -> Option<&str> {
+        self.folder_descriptions.get(folder).map(String::as_str)
+    }
+
+    pub fn taught_folder_profiles(&self) -> Vec<(String, String, usize, Vec<String>, Vec<String>)> {
+        self.folders
+            .iter()
+            .enumerate()
+            .map(|(idx, folder)| {
+                let desc = self
+                    .folder_descriptions
+                    .get(folder)
+                    .cloned()
+                    .unwrap_or_default();
+                let cnt = self.doc_counts.get(idx).copied().unwrap_or(0) as usize;
+                let exts = self
+                    .folder_extensions
+                    .get(folder)
+                    .cloned()
+                    .unwrap_or_default();
+                let samples = self
+                    .folder_sample_files
+                    .get(folder)
+                    .cloned()
+                    .unwrap_or_default();
+                (folder.clone(), desc, cnt, exts, samples)
+            })
+            .collect()
     }
 
     fn dot_row(matrix: &[f32], row: usize, x: &SparseSample) -> f32 {
@@ -715,6 +765,10 @@ impl PersonalFolderRouter {
             struct_std,
             exact_feedback: BTreeMap::new(),
             suppressed_feedback: BTreeMap::new(),
+            folder_descriptions: BTreeMap::new(),
+            folder_extensions: BTreeMap::new(),
+            folder_sample_files: BTreeMap::new(),
+            folder_semantic_embeddings: BTreeMap::new(),
         };
 
         let folder_summary: Vec<(String, usize)> = kept_folders
@@ -743,6 +797,18 @@ impl PersonalFolderRouter {
         text: &str,
         paragraphs: Option<&[String]>,
         boxes: Option<&[[f32; 4]]>,
+    ) -> Option<PersonalPrediction> {
+        self.predict_with_semantic(rel_path, content_hash, text, paragraphs, boxes, None)
+    }
+
+    pub fn predict_with_semantic(
+        &self,
+        rel_path: &str,
+        content_hash: &str,
+        text: &str,
+        paragraphs: Option<&[String]>,
+        boxes: Option<&[[f32; 4]]>,
+        file_embedding: Option<&[f32]>,
     ) -> Option<PersonalPrediction> {
         let suppressed = self.suppressed_feedback.get(content_hash);
         if !content_hash.is_empty() {
@@ -811,19 +877,292 @@ impl PersonalFolderRouter {
             }
         }
 
-        let winner = best_idx?;
-        let margin = if second_score.is_finite() {
-            best_score - second_score
+        let lexical_pred = best_idx.map(|winner| {
+            let margin = if second_score.is_finite() {
+                best_score - second_score
+            } else {
+                best_score
+            };
+            PersonalPrediction {
+                folder: self.folders[winner].clone(),
+                confidence: best_conf,
+                margin,
+                cosine: best_cos,
+                from_exact_feedback: false,
+            }
+        });
+
+        let mut semantic_pred: Option<PersonalPrediction> = None;
+        if let Some(emb) = file_embedding {
+            if !emb.is_empty() && !self.folder_semantic_embeddings.is_empty() {
+                let file_ext = Path::new(rel_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mut hay_tokens: HashSet<String> = HashSet::new();
+                for m in personal_word_re().find_iter(rel_path) {
+                    hay_tokens.insert(m.as_str().to_ascii_lowercase());
+                }
+                for m in personal_word_re().find_iter(text).take(120) {
+                    hay_tokens.insert(m.as_str().to_ascii_lowercase());
+                }
+
+                let mut sem_best: Option<(String, f32, f32)> = None;
+                let mut sem_second = 0.0f32;
+                for folder in &self.folders {
+                    if suppressed.map(|s| s.contains(folder)).unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(centroid) = self.folder_semantic_embeddings.get(folder) else {
+                        continue;
+                    };
+                    if centroid.len() != emb.len() {
+                        continue;
+                    }
+                    let dot: f32 = emb
+                        .iter()
+                        .zip(centroid.iter())
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    let ext_match = !file_ext.is_empty()
+                        && self
+                            .folder_extensions
+                            .get(folder)
+                            .map(|exts| exts.iter().any(|e| e == &file_ext))
+                            .unwrap_or(false);
+                    let desc_overlap = self
+                        .folder_descriptions
+                        .get(folder)
+                        .map(|d| {
+                            let d_words: Vec<String> = personal_word_re()
+                                .find_iter(d)
+                                .map(|m| m.as_str().to_ascii_lowercase())
+                                .filter(|w| w.len() >= 3)
+                                .collect();
+                            if d_words.is_empty() {
+                                0.0f32
+                            } else {
+                                let hits = d_words.iter().filter(|w| hay_tokens.contains(*w)).count();
+                                (hits as f32 / d_words.len().min(6) as f32).min(1.0)
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    let combined = dot
+                        + if ext_match { 0.07 } else { 0.0 }
+                        + (desc_overlap * 0.10);
+                    let passes_floor =
+                        dot >= 0.45 || (dot >= 0.36 && (ext_match || desc_overlap >= 0.33));
+                    if !passes_floor {
+                        continue;
+                    }
+                    let conf = (0.58 + (combined - 0.42).max(0.0) * 1.15).clamp(0.58, 0.96);
+                    match &sem_best {
+                        Some((_, b_comb, _)) if combined <= *b_comb => {
+                            if combined > sem_second {
+                                sem_second = combined;
+                            }
+                        }
+                        Some((_, b_comb, _)) => {
+                            sem_second = *b_comb;
+                            sem_best = Some((folder.clone(), combined, conf));
+                        }
+                        None => {
+                            sem_best = Some((folder.clone(), combined, conf));
+                        }
+                    }
+                }
+                if let Some((folder, combined, conf)) = sem_best {
+                    semantic_pred = Some(PersonalPrediction {
+                        folder,
+                        confidence: conf,
+                        margin: (combined - sem_second).max(0.0),
+                        cosine: combined.min(1.0),
+                        from_exact_feedback: false,
+                    });
+                }
+            }
+        }
+
+        match (lexical_pred, semantic_pred) {
+            (Some(lp), Some(sp)) => {
+                if lp.folder == sp.folder {
+                    Some(PersonalPrediction {
+                        folder: lp.folder,
+                        confidence: lp.confidence.max(sp.confidence).min(0.98),
+                        margin: lp.margin.max(sp.margin),
+                        cosine: lp.cosine.max(sp.cosine),
+                        from_exact_feedback: false,
+                    })
+                } else if sp.confidence >= lp.confidence + 0.04 {
+                    Some(sp)
+                } else {
+                    Some(lp)
+                }
+            }
+            (Some(lp), None) => Some(lp),
+            (None, Some(sp)) => Some(sp),
+            (None, None) => None,
+        }
+    }
+
+    pub fn teach_folder_profile(
+        &mut self,
+        folder: &str,
+        description: &str,
+        samples: &[PersonalTrainingSample],
+        extensions: Vec<String>,
+        sample_files: Vec<String>,
+        semantic_centroid: Option<Vec<f32>>,
+    ) -> Result<f64, RouterError> {
+        let t0 = Instant::now();
+        let norm_folder = validate_relative_path(folder, ResolveOptions::default())?;
+        let clean_desc = description.trim().to_string();
+
+        let idx = if let Some(pos) = self.folders.iter().position(|f| f == &norm_folder) {
+            let base = pos * PERSONAL_TOTAL_DIM;
+            for v in &mut self.weights[base..base + PERSONAL_TOTAL_DIM] {
+                *v = 0.0;
+            }
+            for v in &mut self.prototypes[base..base + PERSONAL_TOTAL_DIM] {
+                *v = 0.0;
+            }
+            self.doc_counts[pos] = 0;
+            pos
         } else {
-            best_score
+            let new_idx = self.folders.len();
+            self.folders.push(norm_folder.clone());
+            self.doc_counts.push(0);
+            self.weights
+                .extend(std::iter::repeat(0.0f32).take(PERSONAL_TOTAL_DIM));
+            self.prototypes
+                .extend(std::iter::repeat(0.0f32).take(PERSONAL_TOTAL_DIM));
+            self.bias.push(-1.35);
+            self.min_cos_floor.push(0.30);
+            self.proto_mean_cos.push(0.62);
+            new_idx
         };
-        Some(PersonalPrediction {
-            folder: self.folders[winner].clone(),
-            confidence: best_conf,
-            margin,
-            cosine: best_cos,
-            from_exact_feedback: false,
-        })
+
+        let mut vecs: Vec<SparseSample> = Vec::with_capacity(samples.len() + 1);
+        let desc_blob = format!(
+            "{} {} {} {}",
+            norm_folder,
+            clean_desc,
+            extensions.join(" "),
+            sample_files.join(" ")
+        );
+        if !desc_blob.trim().is_empty() {
+            vecs.push(build_sparse_vector(
+                &norm_folder,
+                &desc_blob,
+                None,
+                None,
+                &self.struct_mean,
+                &self.struct_std,
+                &self.idf,
+            ));
+        }
+        for s in samples {
+            let augmented = if clean_desc.is_empty() {
+                s.text.clone()
+            } else {
+                format!("{clean_desc}\n{}", s.text)
+            };
+            let p_opt = (!s.paragraphs.is_empty()).then_some(s.paragraphs.as_slice());
+            let b_opt = (!s.boxes.is_empty()).then_some(s.boxes.as_slice());
+            vecs.push(build_sparse_vector(
+                &s.rel_path,
+                &augmented,
+                p_opt,
+                b_opt,
+                &self.struct_mean,
+                &self.struct_std,
+                &self.idf,
+            ));
+        }
+
+        for (i, x) in vecs.iter().enumerate() {
+            let w = if i == 0 && !clean_desc.is_empty() {
+                1.5
+            } else {
+                1.0
+            };
+            Self::add_scaled_row(&mut self.prototypes, idx, x, w);
+        }
+        Self::normalize_row(&mut self.prototypes, idx);
+
+        let base = idx * PERSONAL_TOTAL_DIM;
+        let existing_others = self.folders.len().saturating_sub(1);
+        if existing_others > 0 {
+            let mut mean_other = vec![0.0f32; PERSONAL_TOTAL_DIM];
+            for c in 0..self.folders.len() {
+                if c == idx {
+                    continue;
+                }
+                let c_base = c * PERSONAL_TOTAL_DIM;
+                for i in 0..PERSONAL_TOTAL_DIM {
+                    mean_other[i] += self.prototypes[c_base + i];
+                }
+            }
+            let inv = -0.40 * 5.2 / (existing_others as f32);
+            for i in 0..PERSONAL_TOTAL_DIM {
+                self.weights[base + i] = mean_other[i] * inv + self.prototypes[base + i] * 5.2;
+            }
+        } else {
+            for i in 0..PERSONAL_TOTAL_DIM {
+                self.weights[base + i] = self.prototypes[base + i] * 5.2;
+            }
+        }
+
+        self.doc_counts[idx] = samples.len().max(1) as u32;
+        self.bias[idx] = -1.35;
+        self.min_cos_floor[idx] = 0.28;
+        self.proto_mean_cos[idx] = 0.62;
+
+        self.folder_descriptions
+            .insert(norm_folder.clone(), clean_desc);
+        self.folder_extensions
+            .insert(norm_folder.clone(), extensions);
+        self.folder_sample_files
+            .insert(norm_folder.clone(), sample_files);
+        if let Some(centroid) = semantic_centroid {
+            if !centroid.is_empty() {
+                self.folder_semantic_embeddings
+                    .insert(norm_folder, centroid);
+            }
+        }
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    pub fn forget_folder(&mut self, folder: &str) -> bool {
+        let norm = folder.trim().replace('\\', "/").trim_matches('/').to_string();
+        let mut removed = false;
+        if let Some(idx) = self.folders.iter().position(|f| f == &norm) {
+            self.folders.remove(idx);
+            self.doc_counts.remove(idx);
+            self.bias.remove(idx);
+            self.min_cos_floor.remove(idx);
+            self.proto_mean_cos.remove(idx);
+            let start = idx * PERSONAL_TOTAL_DIM;
+            let end = start + PERSONAL_TOTAL_DIM;
+            self.weights.drain(start..end);
+            self.prototypes.drain(start..end);
+            removed = true;
+        }
+        if self.folder_descriptions.remove(&norm).is_some() {
+            removed = true;
+        }
+        if self.folder_extensions.remove(&norm).is_some() {
+            removed = true;
+        }
+        if self.folder_sample_files.remove(&norm).is_some() {
+            removed = true;
+        }
+        if self.folder_semantic_embeddings.remove(&norm).is_some() {
+            removed = true;
+        }
+        self.exact_feedback.retain(|_, v| v != &norm);
+        removed
     }
 
     pub fn apply_feedback_update(
@@ -1010,6 +1349,10 @@ impl PersonalFolderRouter {
             struct_std: self.struct_std.to_vec(),
             exact_feedback: self.exact_feedback.clone(),
             suppressed_feedback: suppressed_vec,
+            folder_descriptions: self.folder_descriptions.clone(),
+            folder_extensions: self.folder_extensions.clone(),
+            folder_sample_files: self.folder_sample_files.clone(),
+            folder_semantic_embeddings: self.folder_semantic_embeddings.clone(),
         };
         let meta_tmp = dir.join("personal_router_meta.json.tmp");
         let meta_bytes = serde_json::to_vec(&meta)?;
@@ -1103,6 +1446,10 @@ impl PersonalFolderRouter {
             struct_std,
             exact_feedback: meta.exact_feedback,
             suppressed_feedback,
+            folder_descriptions: meta.folder_descriptions,
+            folder_extensions: meta.folder_extensions,
+            folder_sample_files: meta.folder_sample_files,
+            folder_semantic_embeddings: meta.folder_semantic_embeddings,
         }))
     }
 }
