@@ -25,8 +25,8 @@ pub use exclusions::{
 pub use mft_client::MftUsnScanner;
 pub use mft_protocol::{
     MFT_HELPER_VERSION, MftDeltaItem, MftEntry, MftRequest, MftResponse, READ_ONLY_PIPE_SDDL,
-    RawMftRecord, extract_drive_and_subpath, pipe_name_for_current_user,
-    reconstruct_relative_paths,
+    RawMftRecord, build_pipe_sddl_for_user_sid, extract_drive_and_subpath,
+    pipe_name_for_current_user, reconstruct_relative_paths,
 };
 pub use scanner::{
     FolderRollup, ParallelWin32Scanner, Tier1Entry, Tier1ScanReport, compute_drive_map,
@@ -145,6 +145,34 @@ pub fn is_office_lock_name(name: &str) -> bool {
     trimmed.starts_with("~$") || trimmed.starts_with(".~lock.")
 }
 
+pub fn is_safe_cloud_or_wof_reparse_tag(tag: u32) -> bool {
+    let is_cloud = (tag & 0xFFFF_0FFF) == 0x9000_001A || tag == 0x8000_001A;
+    let is_wof = tag == 0x8000_0017;
+    is_cloud || is_wof
+}
+
+#[cfg(windows)]
+fn query_reparse_tag_win32(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    use windows::core::PCWSTR;
+
+    let raw = path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let trimmed = clean.trim_end_matches(['\\', '/']);
+    if trimmed.len() <= 2 && trimmed.ends_with(':') {
+        return None;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }.ok()?;
+    let _ = unsafe { FindClose(handle) };
+    Some(data.dwReserved0)
+}
+
 pub fn is_reparse_or_symlink(path: &Path) -> bool {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -156,6 +184,11 @@ pub fn is_reparse_or_symlink(path: &Path) -> bool {
     #[cfg(windows)]
     {
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if let Some(tag) = query_reparse_tag_win32(path) {
+                if is_safe_cloud_or_wof_reparse_tag(tag) {
+                    return false;
+                }
+            }
             return true;
         }
     }

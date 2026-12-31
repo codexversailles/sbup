@@ -172,7 +172,8 @@ fn read_dir_win32(dir_path: &Path) -> Vec<DirChild> {
         if name != "." && name != ".." {
             let attrs = data.dwFileAttributes;
             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && !crate::is_safe_cloud_or_wof_reparse_tag(data.dwReserved0);
             let size_bytes = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
             let mtime_ns = filetime_to_unix_ns(data.ftLastWriteTime);
             items.push(DirChild {
@@ -355,7 +356,9 @@ impl ParallelWin32Scanner {
                                     local.excluded_dirs += 1;
                                 }
                                 local.folders.push(norm_rel.clone());
-                                new_dirs.push((child_abs, norm_rel, excl));
+                                if excl != Some(ExclusionReason::SystemDir) {
+                                    new_dirs.push((child_abs, norm_rel, excl));
+                                }
                             } else {
                                 let ext = Path::new(&child.name)
                                     .extension()

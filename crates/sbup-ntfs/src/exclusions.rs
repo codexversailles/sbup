@@ -56,6 +56,20 @@ const DEV_CACHE_DIRS: &[&str] = &[
     "site-packages",
     "cmake-build-debug",
     "cmake-build-release",
+    ".gemini",
+    ".agents",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
+    ".ollama",
+    ".huggingface",
+    ".docker",
+    ".android",
+    ".conda",
+    ".pyenv",
+    ".nvm",
+    ".claude",
+    ".cursor",
 ];
 
 const MEDIA_GAME_EXACT: &[&str] = &[

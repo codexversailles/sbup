@@ -54,13 +54,36 @@ pub fn filter_helper_entries(
             skipped_reparse_points += 1;
             continue;
         }
-        if validate_relative_path(&item.rel_path, ResolveOptions::default()).is_err() {
+        let Ok(norm_check) = validate_relative_path(&item.rel_path, ResolveOptions::default()) else {
             skipped_unsafe_names += 1;
+            continue;
+        };
+        let excl = is_rel_path_excluded(&norm_check, item.is_dir, policy);
+        if excl.is_some() {
+            if item.is_dir {
+                excluded_dirs += 1;
+                folders.push(norm_check);
+            } else {
+                excluded_files += 1;
+                entries.push(Tier1Entry {
+                    volume_serial,
+                    mft_file_id: item.mft_file_id,
+                    parent_file_id: item.parent_file_id,
+                    rel_path: norm_check.clone(),
+                    abs_path: canon_root.join(&norm_check),
+                    ext: item.ext,
+                    size_bytes: item.size_bytes,
+                    mtime_ns: item.mtime_ns,
+                    is_reparse_point: false,
+                    is_excluded: true,
+                    exclusion_reason: excl,
+                });
+            }
             continue;
         }
         let (norm_rel, abs_path) = match safe_resolve_under_root(
             canon_root,
-            &item.rel_path,
+            &norm_check,
             ResolveOptions::default(),
         ) {
             Ok(v) => v,
@@ -73,11 +96,7 @@ pub fn filter_helper_entries(
                 continue;
             }
         };
-        let excl = is_rel_path_excluded(&norm_rel, item.is_dir, policy);
         if item.is_dir {
-            if excl.is_some() {
-                excluded_dirs += 1;
-            }
             folders.push(norm_rel);
         } else {
             let (size_bytes, mtime_ns) = if item.size_bytes == 0 && item.mtime_ns == 0 {
@@ -87,10 +106,6 @@ pub fn filter_helper_entries(
             } else {
                 (item.size_bytes, item.mtime_ns)
             };
-            let is_excluded = excl.is_some();
-            if is_excluded {
-                excluded_files += 1;
-            }
             entries.push(Tier1Entry {
                 volume_serial,
                 mft_file_id: item.mft_file_id,
@@ -101,8 +116,8 @@ pub fn filter_helper_entries(
                 size_bytes,
                 mtime_ns,
                 is_reparse_point: false,
-                is_excluded,
-                exclusion_reason: excl,
+                is_excluded: false,
+                exclusion_reason: None,
             });
         }
     }
@@ -238,6 +253,14 @@ impl MftUsnScanner {
     ) -> Result<Tier1ScanReport, NtfsGuardError> {
         let fallback = ParallelWin32Scanner::new(self.max_threads, self.policy.clone());
         if !use_turbo_ntfs {
+            return fallback.scan_subpath(root, subpath);
+        }
+        let is_drive_root = canonicalize_root(root.as_ref())
+            .ok()
+            .and_then(|c| extract_drive_and_subpath(&c))
+            .map(|(_, root_sub)| root_sub.is_empty() && (subpath == "." || subpath.is_empty()))
+            .unwrap_or(false);
+        if !is_drive_root {
             return fallback.scan_subpath(root, subpath);
         }
         match self.try_scan_via_helper(root.as_ref(), subpath) {

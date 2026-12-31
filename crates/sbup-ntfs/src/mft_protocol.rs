@@ -6,7 +6,21 @@ use serde::{Deserialize, Serialize};
 use crate::{RESERVED_INTERNAL_DIRS, ResolveOptions, is_office_lock_name, validate_relative_path};
 
 pub const MFT_HELPER_VERSION: &str = "0.1.0";
-pub const READ_ONLY_PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)";
+pub const READ_ONLY_PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
+pub fn build_pipe_sddl_for_user_sid(user_sid: Option<&str>) -> String {
+    match user_sid {
+        Some(sid)
+            if sid.starts_with("S-1-")
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-') =>
+        {
+            format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})(A;;GRGW;;;IU)")
+        }
+        _ => READ_ONLY_PIPE_SDDL.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MftEntry {
@@ -128,11 +142,14 @@ pub fn reconstruct_relative_paths(
         .replace('\\', "/")
         .trim_matches('/')
         .to_string();
-    let root_lower = root_norm.to_ascii_lowercase();
-    let root_prefix_lower = if root_lower.is_empty() {
-        String::new()
+    let root_segs: Vec<String> = if root_norm.is_empty() {
+        Vec::new()
     } else {
-        format!("{root_lower}/")
+        root_norm
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
     };
 
     let mut out = Vec::new();
@@ -180,13 +197,16 @@ pub fn reconstruct_relative_paths(
         }
 
         segs.reverse();
-        let full_rel = segs.join("/");
-        let full_lower = full_rel.to_ascii_lowercase();
-
-        let sub_rel = if root_prefix_lower.is_empty() {
-            full_rel
-        } else if full_lower.starts_with(&root_prefix_lower) {
-            full_rel[root_prefix_lower.len()..].to_string()
+        let sub_rel = if root_segs.is_empty() {
+            segs.join("/")
+        } else if segs.len() > root_segs.len()
+            && segs
+                .iter()
+                .take(root_segs.len())
+                .zip(root_segs.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            segs[root_segs.len()..].join("/")
         } else {
             continue;
         };

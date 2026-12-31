@@ -1,9 +1,57 @@
 use std::time::Instant;
 
 use sbup_ntfs::{
-    MFT_HELPER_VERSION, MftRequest, MftResponse, READ_ONLY_PIPE_SDDL, RawMftRecord,
+    MFT_HELPER_VERSION, MftRequest, MftResponse, RawMftRecord, build_pipe_sddl_for_user_sid,
     reconstruct_relative_paths,
 };
+
+#[cfg(windows)]
+fn current_token_user_sid() -> Option<String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PWSTR;
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok.is_err() {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).is_err() || sid_pwstr.is_null() {
+            return None;
+        }
+        let sid = sid_pwstr.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast::<c_void>())));
+        sid
+    }
+}
+
+#[cfg(not(windows))]
+fn current_token_user_sid() -> Option<String> {
+    None
+}
 
 #[cfg(windows)]
 pub fn verify_read_only_pipe_sddl() -> Result<(), String> {
@@ -16,7 +64,8 @@ pub fn verify_read_only_pipe_sddl() -> Result<(), String> {
     use windows::Win32::Security::PSECURITY_DESCRIPTOR;
     use windows::core::PCWSTR;
 
-    let wide: Vec<u16> = OsStr::new(READ_ONLY_PIPE_SDDL)
+    let sddl = build_pipe_sddl_for_user_sid(current_token_user_sid().as_deref());
+    let wide: Vec<u16> = OsStr::new(&sddl)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -151,7 +200,7 @@ fn enum_ntfs_volume(drive_letter: char, root_subpath: &str) -> MftResponse {
         LowUsn: 0,
         HighUsn: journal.NextUsn,
     };
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut raw_records: Vec<RawMftRecord> = Vec::new();
 
     loop {
@@ -288,7 +337,7 @@ fn read_usn_delta(
         BytesToWaitFor: 0,
         UsnJournalID: usn_journal_id,
     };
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut items = Vec::new();
     let mut latest_usn = start_usn;
 
@@ -403,7 +452,44 @@ pub fn handle_request(req: MftRequest) -> MftResponse {
 }
 
 #[cfg(windows)]
+fn write_all_pipe(pipe: windows::Win32::Foundation::HANDLE, data: &[u8]) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::WriteFile;
+
+    let mut written_total = 0usize;
+    while written_total < data.len() {
+        let end = (written_total + 65536).min(data.len());
+        let mut chunk_written = 0u32;
+        unsafe {
+            WriteFile(
+                pipe,
+                Some(&data[written_total..end]),
+                Some(&mut chunk_written),
+                None,
+            )
+            .map_err(|e| format!("pipe write failed: {e}"))?;
+        }
+        if chunk_written == 0 {
+            return Err("pipe write stalled with 0 bytes".to_string());
+        }
+        written_total += chunk_written as usize;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn serve_named_pipe(pipe_name: &str) -> Result<(), String> {
+    serve_named_pipe_with_limit(pipe_name, None, handle_request)
+}
+
+#[cfg(windows)]
+fn serve_named_pipe_with_limit<F>(
+    pipe_name: &str,
+    max_requests: Option<usize>,
+    mut handler: F,
+) -> Result<(), String>
+where
+    F: FnMut(MftRequest) -> MftResponse,
+{
     use std::ffi::OsStr;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -412,9 +498,7 @@ pub fn serve_named_pipe(pipe_name: &str) -> Result<(), String> {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::{
-        FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
-    };
+    use windows::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -425,46 +509,53 @@ pub fn serve_named_pipe(pipe_name: &str) -> Result<(), String> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let sddl_wide: Vec<u16> = OsStr::new(READ_ONLY_PIPE_SDDL)
+    let sddl = build_pipe_sddl_for_user_sid(current_token_user_sid().as_deref());
+    let sddl_wide: Vec<u16> = OsStr::new(&sddl)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
 
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("SDDL failed: {e}"))?;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_wide.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            4,
+            65536,
+            65536,
+            5000,
+            Some(&sa),
+        )
+    };
+    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+
+    if pipe.is_invalid() {
+        return Err("CreateNamedPipeW returned INVALID_HANDLE_VALUE".to_string());
+    }
+
+    let mut handled = 0usize;
     loop {
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl_wide.as_ptr()),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
-            )
-            .map_err(|e| format!("SDDL failed: {e}"))?;
+        if let Some(limit) = max_requests {
+            if handled >= limit {
+                break;
+            }
         }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: false.into(),
-        };
-
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(pipe_wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                4,
-                65536,
-                65536,
-                5000,
-                Some(&sa),
-            )
-        };
-        let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-
-        if pipe.is_invalid() {
-            return Err("CreateNamedPipeW returned INVALID_HANDLE_VALUE".to_string());
-        }
-
         let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
             Ok(()) => true,
             Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
@@ -489,7 +580,7 @@ pub fn serve_named_pipe(pipe_name: &str) -> Result<(), String> {
                     .next()
                     .unwrap_or(&req_bytes),
             ) {
-                Ok(req) => handle_request(req),
+                Ok(req) => handler(req),
                 Err(e) => MftResponse::Error {
                     code: "bad_request".to_string(),
                     message: e.to_string(),
@@ -497,14 +588,15 @@ pub fn serve_named_pipe(pipe_name: &str) -> Result<(), String> {
             };
             if let Ok(mut out) = serde_json::to_vec(&resp) {
                 out.push(b'\n');
-                let mut written = 0u32;
-                let _ = unsafe { WriteFile(pipe, Some(&out), Some(&mut written), None) };
+                let _ = write_all_pipe(pipe, &out);
                 let _ = unsafe { FlushFileBuffers(pipe) };
             }
             let _ = unsafe { DisconnectNamedPipe(pipe) };
+            handled += 1;
         }
-        let _ = unsafe { CloseHandle(pipe) };
     }
+    let _ = unsafe { CloseHandle(pipe) };
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -527,5 +619,68 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_snapshot_exceeding_64kb_transfers_intact_over_pipe() {
+        use sbup_ntfs::{MftEntry, MftUsnScanner};
+        use std::thread;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let pipe = format!(r"\\.\pipe\SbupMftTest_{nonce}");
+        let pipe_srv = pipe.clone();
+
+        let srv = thread::spawn(move || {
+            serve_named_pipe_with_limit(&pipe_srv, Some(1), |_req| {
+                let entries: Vec<MftEntry> = (0..1800)
+                    .map(|i| MftEntry {
+                        mft_file_id: i + 100,
+                        parent_file_id: 5,
+                        rel_path: format!("Folder_{:02}/Document_{:05}_Quarterly_Report.pdf", i % 20, i),
+                        ext: ".pdf".to_string(),
+                        size_bytes: 4096 + i,
+                        mtime_ns: 1_700_000_000_000_000_000,
+                        is_dir: false,
+                        is_reparse_point: false,
+                    })
+                    .collect();
+                MftResponse::VolumeSnapshot {
+                    volume_serial: 42,
+                    usn_journal_id: 7,
+                    next_usn: 99,
+                    entries,
+                    elapsed_ms: 1.5,
+                }
+            })
+        });
+
+        let client = MftUsnScanner {
+            pipe_name: pipe,
+            ..MftUsnScanner::default()
+        };
+        let mut resp = None;
+        for _ in 0..30 {
+            match client.send_request(&MftRequest::EnumVolume {
+                drive_letter: 'C',
+                root_subpath: String::new(),
+            }) {
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        let got = resp.expect("large pipe response");
+        match got {
+            MftResponse::VolumeSnapshot { entries, .. } => assert_eq!(entries.len(), 1800),
+            other => panic!("unexpected snapshot response: {other:?}"),
+        }
+        srv.join().expect("server thread").expect("server ok");
     }
 }
